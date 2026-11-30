@@ -4,7 +4,9 @@
 
 use alloy_sol_types::SolCall;
 use botstadia_chain::abi::Results;
-use botstadia_chain::rpc::{BlockTag, Client, Http, Receipt};
+use botstadia_chain::rpc::{BlockTag, Receipt};
+
+use crate::rpc::Rpc;
 use botstadia_chain::sign::Key;
 use botstadia_chain::{Address, B256, Bytes, tx};
 
@@ -17,7 +19,7 @@ pub trait Submitter {
 }
 
 pub struct ChainSubmitter {
-    pub providers: Vec<Client<Http>>,
+    pub providers: Vec<Rpc>,
     pub key: Key,
     pub chain_id: u64,
     pub results: Address,
@@ -85,7 +87,7 @@ impl ChainTx for ChainSubmitter {
         // The higher of two: one a block behind would reuse a spent nonce.
         let mut seen = Vec::with_capacity(2);
         let mut last = anyhow::anyhow!("no provider");
-        for p in &self.providers {
+        for p in crate::rpc::in_turn(&self.providers) {
             match p.nonce(self.key.address(), BlockTag::Latest).await {
                 Ok(n) => seen.push(n),
                 Err(e) => last = e,
@@ -108,7 +110,7 @@ impl ChainTx for ChainSubmitter {
         // and the real anchor runs out of gas.
         let mut estimates = Vec::with_capacity(2);
         let mut last = anyhow::anyhow!("no provider");
-        for p in &self.providers {
+        for p in crate::rpc::in_turn(&self.providers) {
             match p.estimate_gas(self.key.address(), to, &data).await {
                 Ok(gas) => estimates.push(gas),
                 Err(e) => last = e,
@@ -150,10 +152,12 @@ impl ChainTx for ChainSubmitter {
         Err(last)
     }
 
+    /// One provider's answer, the next asked only if it fails: a receipt is
+    /// polled often while a batch waits, and none yet is an answer.
     async fn receipt(&self, hash: B256) -> anyhow::Result<Option<Receipt>> {
-        for p in &self.providers {
-            if let Ok(Some(r)) = p.receipt(hash).await {
-                return Ok(Some(r));
+        for p in crate::rpc::in_turn(&self.providers) {
+            if let Ok(r) = p.receipt(hash).await {
+                return Ok(r);
             }
         }
         Ok(None)

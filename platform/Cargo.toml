@@ -84,7 +84,7 @@ console_error_panic_hook = "0.1.7"
 # The session host, the CLI and botstadia-train (native), the policy shell (wasip2)
 anyhow = "1.0.100"
 clap = { version = "4.6.7", features = ["derive", "env"] }
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "tls-rustls", "api-23"] }
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-rustls", "api-23"] }
 # Exact: Wasmtime is part of the budget version (BOTS.md#budget-versions), so
 # a `cargo update` must never move it. `budget::pin` checks the lockfile.
 wasmtime = "=50.0.1"

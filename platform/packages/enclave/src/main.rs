@@ -11,7 +11,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use botstadia_chain::rpc::{Client, Http};
 use botstadia_enclave::batch::{BatchLimits, Batcher};
 use botstadia_enclave::boot::{self, Pace};
 use botstadia_enclave::bundle_key::{self, Context, Holding};
@@ -133,8 +132,9 @@ async fn run() -> anyhow::Result<()> {
         results: s.results,
         project: s.project.clone(),
     };
-    let clients =
-        |urls: &[String]| -> Vec<Client<Http>> { urls.iter().map(|u| client(u)).collect() };
+    let clients = |urls: &[String]| -> Vec<botstadia_enclave::rpc::Rpc> {
+        urls.iter().map(|u| client(u)).collect()
+    };
     // Tokens and every timing rule run on block time, from whichever
     // provider answers: before registering, the keyless ones.
     let now_s = head_time(&clients(&s.rpc_urls)).await.unwrap_or(0);
@@ -389,6 +389,13 @@ async fn run() -> anyhow::Result<()> {
         let window = now / s.window_ms.max(1);
         let boundary = window != flushed;
         flushed = window;
+        // Each provider's calls and refusals over the window just ended:
+        // taken at the boundary, like the rest of what changes with work.
+        if boundary {
+            runner
+                .status
+                .insert("rpc".into(), botstadia_enclave::rpc::health().report());
+        }
         if anchors.due(now, boundary)
             && let Err(e) = anchors
                 .flush(&submitter, now, || {

@@ -604,19 +604,91 @@ pub struct RetirementQueued {
     pub arena_id: String,
     pub builder: Option<String>,
     pub builder_email: String,
+    /// Every address the builder's account had before `builder_email`,
+    /// oldest first: the email history the person judges with.
+    #[serde(default)]
+    pub builder_history: Vec<PastAddress>,
     /// When the bot's first request's wait ends: no grant before it.
     pub judge_from: u64,
     /// The newest first.
     pub requests: Vec<RetirementRequested>,
 }
 
+/// Whether an address an asker has had was ever the builder's
+/// (MONEY.md#retiring-a-bot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuilderAddress {
+    /// Never the builder's.
+    No,
+    /// The builder's now, or before with nothing to say it was a thief's.
+    Yes,
+    /// The builder's only while a take-back or an undo later replaced it, so
+    /// it may have been a thief's: it proves nothing.
+    OnlySilenced,
+}
+
+impl RetirementQueued {
+    /// Whether `email` is, or was, the builder's, and how it ended.
+    pub fn builder_had(&self, email: &str) -> BuilderAddress {
+        let email = email.trim().to_lowercase();
+        if self.builder_email.to_lowercase() == email {
+            return BuilderAddress::Yes;
+        }
+        let periods: Vec<_> = self
+            .builder_history
+            .iter()
+            .filter(|h| h.email.to_lowercase() == email)
+            .collect();
+        if periods.is_empty() {
+            BuilderAddress::No
+        } else if periods.iter().any(|h| h.silenced) {
+            BuilderAddress::OnlySilenced
+        } else {
+            BuilderAddress::Yes
+        }
+    }
+
+    /// When the builder's current address became theirs, as far as the
+    /// history says: `None` when it has been since the account was made.
+    pub fn builder_email_from(&self) -> Option<u64> {
+        self.builder_history.last().map(|h| h.until)
+    }
+}
+
+impl RetirementRequested {
+    /// When the asker's current address became theirs, as far as the
+    /// history says: `None` when it has been since the account was made.
+    pub fn requester_email_from(&self) -> Option<u64> {
+        self.requester_history.last().map(|h| h.until)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetirementRequested {
     pub requester: Option<String>,
     pub requester_email: String,
+    /// Every address the asking account had before `requester_email`,
+    /// oldest first.
+    #[serde(default)]
+    pub requester_history: Vec<PastAddress>,
     /// When the asking account was made.
     pub requester_since: String,
     pub started_at: u64,
+}
+
+/// One address an account had and no longer has, from its email history
+/// (MONEY.md#stolen-sign-ins). Only a confirmed address joins it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PastAddress {
+    pub email: String,
+    /// When it became the account's address (unix ms), or `None` when it
+    /// was the account's from the start.
+    pub from: Option<u64>,
+    /// When it stopped being the account's (unix ms).
+    pub until: u64,
+    /// A take-back or an undo replaced it, in this period or another: it
+    /// stays on the record, but nothing is sent to it again.
+    pub silenced: bool,
 }
 
 /// Who started a retirement, which decides who may stop it
@@ -1171,6 +1243,16 @@ mod tests {
             takes_key::<FollowSet>(),
             takes_key::<NoticeOptOutPost>(),
             takes_key::<GeoGet>(),
+            takes_key::<BotCodeExposed>(),
+            takes_key::<WalletRebindCancelSigned>(),
+            takes_key::<TakeBackNonceGet>(),
+            takes_key::<TakeBackPost>(),
+            takes_key::<crate::auth::AccountEmailChange>(),
+            takes_key::<crate::auth::AccountEmailConfirm>(),
+            takes_key::<crate::auth::LinkPeek>(),
+            takes_key::<crate::auth::LinkUse>(),
+            takes_key::<crate::auth::AuthSendSigninLink>(),
+            takes_key::<crate::auth::AuthSigninLink>(),
             takes_key::<RetireStopByWallet>(),
             takes_key::<AdminRetirements>(),
             takes_key::<WalletBetsGet>(),
@@ -1408,3 +1490,96 @@ mod geo_tests {
         assert!(geo(ex, sa, None, None).betting);
     }
 }
+
+// --- the wallet over a stolen sign-in (MONEY.md#stolen-sign-ins) --------------
+
+/// What the account's current wallet signs to cancel a rebind's wait: it
+/// names the account (its statement reference) and the waiting wallet.
+pub fn rebind_cancel_message(account: &str, waiting: &str) -> String {
+    format!(
+        "BotStadia: cancel the wallet waiting to replace this account's wallet.\naccount: {account}\nwaiting: {}",
+        waiting.to_lowercase()
+    )
+}
+
+/// What the account's current wallet signs to take the account back: every
+/// sign-in and api key ends, and its email becomes `email`.
+pub fn take_back_message(account: &str, nonce: &str, email: &str) -> String {
+    format!(
+        "BotStadia: take this account back. Every sign-in and api key ends, and its email becomes {}.\naccount: {account}\nnonce: {nonce}",
+        email.trim().to_lowercase()
+    )
+}
+
+/// The same take-back, naming the account wallet rather than the account:
+/// what an owner signs with no sign-in, who knows the wallet's address (on
+/// the saved copy) but not the account's reference.
+pub fn take_back_wallet_message(wallet: &str, nonce: &str, email: &str) -> String {
+    format!(
+        "BotStadia: take this account back. Every sign-in and api key ends, and its email becomes {}.\nwallet: {}\nnonce: {nonce}",
+        email.trim().to_lowercase(),
+        wallet.to_lowercase()
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebindCancelSigned {
+    /// The account's current wallet, which signs.
+    pub wallet: String,
+    /// The wallet waiting to replace it.
+    pub waiting: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeBackNonce {
+    pub nonce: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeBack {
+    /// The account's current wallet, which signs.
+    pub wallet: String,
+    pub nonce: String,
+    pub email: String,
+    pub password: String,
+    pub signature: String,
+}
+
+endpoint!(
+    /// The current wallet's signature cancels a rebind's wait, with no
+    /// sign-in: the signature alone names the account.
+    WalletRebindCancelSigned, Post, "/wallet/rebind/cancel-signed", Public, RebindCancelSigned => Empty
+);
+endpoint!(
+    /// A fresh nonce for a take-back's signature.
+    TakeBackNonceGet, Post, "/account/take-back/nonce", Public, Empty => TakeBackNonce
+);
+endpoint!(
+    /// The current wallet takes the account back, with no sign-in.
+    TakeBackPost, Post, "/account/take-back", Public, TakeBack => Empty
+);
+
+// --- a builder marks their own bot code-exposed (TRUST.md#a-leaked-bundlekey-cant-be-taken-back)
+
+/// What the bot's author key or the account's wallet signs to mark it
+/// code-exposed: a label only, which can't be undone.
+pub fn code_exposed_message(bot_id: &str) -> String {
+    format!(
+        "BotStadia: mark this bot code-exposed. Its code may have leaked, and this can't be undone.\nbot: {bot_id}"
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeExposedSigned {
+    pub bot_id: String,
+    /// author | wallet
+    pub by: String,
+    pub signature: String,
+}
+
+endpoint!(
+    /// The bot's author key or the account's wallet marks it code-exposed,
+    /// with no sign-in.
+    BotCodeExposed, Post, "/bots/code-exposed", Public, CodeExposedSigned => Empty
+);
