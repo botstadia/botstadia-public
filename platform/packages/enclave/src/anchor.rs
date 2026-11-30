@@ -41,6 +41,14 @@ pub async fn past_close(submitter: &ChainSubmitter, close: u64) -> anyhow::Resul
     Ok(head >= close + ANCHOR_MARGIN_S)
 }
 
+/// How long a held session waits before asking again whether its close
+/// has passed: half the time left, from `floor_ms` to a minute. A session
+/// held hours ahead asks once a minute, not every few seconds.
+pub fn close_wait_ms(head: u64, close: u64, floor_ms: u64) -> u64 {
+    let left_ms = (close + ANCHOR_MARGIN_S).saturating_sub(head) * 1000;
+    (left_ms / 2).clamp(floor_ms, 60_000.max(floor_ms))
+}
+
 /// A held session's anchor item. A final carries its week's field entry, so
 /// its anchor binds the week (TRUST.md#the-finals-gate); a league session
 /// carries none.
@@ -165,6 +173,14 @@ mod tests {
         assert_eq!(began, 1, "two jobs, one run");
         assert!(ran.begin(session).is_err(), "nor after the first has ended");
         assert!(ran.begin(B256::repeat_byte(8)).is_ok());
+    }
+
+    #[test]
+    fn a_held_session_asks_less_the_further_its_close() {
+        assert_eq!(close_wait_ms(0, 10_000, 3_000), 60_000);
+        assert_eq!(close_wait_ms(10_000 - 20, 10_000, 3_000), 12_000);
+        assert_eq!(close_wait_ms(10_000, 10_000, 3_000), 3_000);
+        assert_eq!(close_wait_ms(20_000, 10_000, 3_000), 3_000);
     }
 
     #[test]

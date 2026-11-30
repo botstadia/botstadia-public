@@ -14,7 +14,7 @@ use botstadia_shared::platform::{ArchiveUpload, FleetArchive, JobOffer};
 use botstadia_upload::seal::Sealed;
 use serde_json::{Value, json};
 
-use crate::anchor::{Anchored, past_close, room_to_anchor, wait_final};
+use crate::anchor::{Anchored, room_to_anchor, wait_final};
 use crate::batch::{Batcher, Entry, Landed};
 use crate::bundle_key::BundleKey;
 use crate::cdn::AnyCdn;
@@ -100,7 +100,8 @@ impl JobExecutor {
         }
     }
 
-    /// The providers serving the binding's chain now: checked for each job.
+    /// The providers serving the binding's chain: each checked at boot and
+    /// on every reconnect (chain_view::serving).
     async fn urls(&self) -> anyhow::Result<Vec<String>> {
         serving(&self.settings.rpc_urls, self.settings.chain_id).await
     }
@@ -191,18 +192,24 @@ impl JobExecutor {
         loop {
             let mut unread = 0u32;
             loop {
-                match past_close(&sub, held.payload.close).await {
-                    Ok(true) => break,
-                    Ok(false) => unread = 0,
+                let wait = match crate::chain_view::head_time(&sub.providers).await {
+                    Ok(head) if head >= held.payload.close + crate::anchor::ANCHOR_MARGIN_S => {
+                        break;
+                    }
+                    Ok(head) => {
+                        unread = 0;
+                        crate::anchor::close_wait_ms(head, held.payload.close, CLOSE_POLL_MS)
+                    }
                     Err(e) => {
                         unread += 1;
                         // Unanchored still: five minutes unread gives it back.
                         if unread >= 100 {
                             return Ok(given_back(format!("no head to anchor by: {e:#}")));
                         }
+                        CLOSE_POLL_MS
                     }
-                }
-                sleep(CLOSE_POLL_MS).await;
+                };
+                sleep(wait).await;
             }
             // Never an anchor whose result couldn't land in time: the
             // finality lag now, the longest session, the result's age.

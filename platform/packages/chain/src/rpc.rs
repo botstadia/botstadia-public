@@ -149,6 +149,10 @@ impl<T: Transport> Client<T> {
         Self { transport }
     }
 
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
     pub async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
         let body =
             json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
@@ -406,6 +410,39 @@ impl Http {
     }
 }
 
+/// A provider's refusal by HTTP status (a free tier's 429, a 408, a 5xx),
+/// kept typed so a caller can tell a limit from an outage.
+#[derive(Debug)]
+pub struct HttpStatus {
+    pub status: u16,
+}
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RPC returned HTTP {}", self.status)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+/// Whether a transport error is no connection at all.
+#[cfg(feature = "native")]
+pub fn connect_failed(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
+    })
+}
+
+/// Whether a transport error is a timeout.
+#[cfg(feature = "native")]
+pub fn timed_out(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_timeout)
+    })
+}
+
 #[cfg(feature = "native")]
 impl Transport for Http {
     async fn post(&self, body: String) -> anyhow::Result<String> {
@@ -415,13 +452,17 @@ impl Transport for Http {
             .header("content-type", "application/json")
             .body(body)
             .send()
-            .await?;
-        anyhow::ensure!(
-            response.status().is_success(),
-            "RPC returned HTTP {}",
-            response.status()
-        );
-        Ok(response.text().await?)
+            .await
+            // Never the URL in an error: a provider's holds its key, and
+            // errors reach logs, the api and alerts.
+            .map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(HttpStatus {
+                status: response.status().as_u16(),
+            }
+            .into());
+        }
+        Ok(response.text().await.map_err(reqwest::Error::without_url)?)
     }
 }
 

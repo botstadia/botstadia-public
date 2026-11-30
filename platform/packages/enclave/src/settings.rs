@@ -136,8 +136,14 @@ mod tests {
                     crate::constants::TARGET != crate::constants::Target::Prod,
                     s.chain_id == 84532
                 );
-                // The keyless one until the api hands over the keys.
-                assert_eq!(s.rpc_urls, ["https://sepolia.base.org"]);
+                // The keyless ones until the api hands over the keys.
+                assert_eq!(
+                    s.rpc_urls,
+                    [
+                        "https://sepolia.base.org",
+                        "https://base-sepolia-rpc.publicnode.com"
+                    ]
+                );
                 assert!(s.keyed_chain.is_some());
                 assert_eq!(s.cdn, crate::constants::CDN);
                 assert_eq!(s.project, "botstadia");

@@ -11,7 +11,7 @@
 # The compiler and wasm-bindgen are pinned (images by digest, the toolchain
 # by rust-toolchain.toml, wasm-bindgen by Cargo.lock), the compile runs with
 # no network, and paths are remapped to fixed ones.
-ARG RUST_IMAGE=rust:1.98.0-slim-bookworm@sha256:1469a27c125cb5a3aebfa4f4e4665d935b02fb72cc093b2c974b3d740e43f157
+ARG RUST_IMAGE=rust:1.100.0-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37
 ARG PYTHON_IMAGE=python:3.13-slim-bookworm@sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72
 
 FROM --platform=linux/amd64 ${PYTHON_IMAGE} AS chains

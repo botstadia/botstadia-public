@@ -118,6 +118,16 @@ pub const CDN: &str = "https://cdn.botstadia.mediabucket.io";
 pub struct Provider {
     pub name: &'static str,
     pub url: &'static str,
+    /// Its rate budget for one machine: about 60% of its free tier shared
+    /// by two machines (a fleet of one plus a handover, or launch's two
+    /// holders), since a key's tier is per key. config.yml's "RPC
+    /// providers' free tiers" has each tier, its date and source
+    /// (OPERATIONS.md#rpc-providers).
+    pub budget: Option<crate::rpc::Budget>,
+}
+
+const fn budget(per_min: u32, burst: u32) -> Option<crate::rpc::Budget> {
+    Some(crate::rpc::Budget { per_min, burst })
 }
 
 /// What an image holds for one chain it serves.
@@ -138,25 +148,42 @@ pub const GUEST_IMAGE_ID: &str =
 /// (results contract) on the one chain, sharing one Groth16 verifier.
 pub const BASE_SEPOLIA: ChainConstants = ChainConstants {
     chain_id: 84532,
-    // In the order they're asked: the first to answer, and for agreement the
-    // first two. The keyless one first, then the largest free allowance, so
-    // no keyed allowance pays for every wait.
+    // Every read starts one further along this list (crate::rpc::rotated),
+    // and each provider is held to its budget, so any two that answer
+    // agree and no free allowance pays for every wait. Keyless first:
+    // before registering, they alone read block time.
     providers: &[
+        // Rate-limited and best effort, limits unstated: well under what
+        // one machine could ask.
         Provider {
             name: "base",
             url: "https://sepolia.base.org",
+            budget: budget(300, 30),
         },
+        // PublicNode: keyless, limits unstated; it prunes old state, so a
+        // read far back goes on to the next provider.
+        Provider {
+            name: "publicnode",
+            url: "https://base-sepolia-rpc.publicnode.com",
+            budget: budget(300, 30),
+        },
+        // 50M CU a 30 days at 20 CU a call: about 58 calls a minute.
         Provider {
             name: "drpc",
             url: "https://lb.drpc.org/ogrpc?network=base-sepolia&dkey={key}",
+            budget: budget(17, 10),
         },
+        // 3M credits a day at 80 a call: about 26 calls a minute.
         Provider {
             name: "infura",
             url: "https://base-sepolia.infura.io/v3/{key}",
+            budget: budget(8, 4),
         },
+        // 30M CU a month at 26 an eth_call: about 26 calls a minute.
         Provider {
             name: "alchemy",
             url: "https://base-sepolia.g.alchemy.com/v2/{key}",
+            budget: budget(8, 5),
         },
     ],
     verifier: "0xe403B9a3B6aD517E1ACFeb3C05824A5cE808a423",
@@ -185,8 +212,25 @@ pub fn chain(chain_id: u64) -> anyhow::Result<&'static ChainConstants> {
         .ok_or_else(|| anyhow::anyhow!("this image serves no chain {chain_id}"))
 }
 
+/// The allowlisted provider a URL is, by its host and path before the key.
+pub fn provider_of(url: &str) -> Option<&'static Provider> {
+    // Every chain any target's image serves: prod's mainnet once it's added.
+    chains(Target::Testnet)
+        .iter()
+        .chain(chains(Target::Prod))
+        .flat_map(|c| c.providers)
+        .find(|p| {
+            let fixed = p.url.split("{key}").next().unwrap_or(p.url);
+            if p.url.contains("{key}") {
+                url.starts_with(fixed)
+            } else {
+                url == p.url
+            }
+        })
+}
+
 /// The allowlisted providers that need no key: enough to read block time
-/// before registering, never two to agree on.
+/// before registering.
 pub fn keyless_urls(chain: &ChainConstants) -> Vec<String> {
     chain
         .providers
@@ -247,11 +291,18 @@ mod constant_tests {
     fn a_launch_chooses_keys_never_hosts() {
         let urls = rpc_urls(&BASE_SEPOLIA, "alchemy=a1, infura=b2,drpc=c-3").unwrap();
         assert_eq!(urls[0], "https://sepolia.base.org");
+        assert_eq!(urls[1], "https://base-sepolia-rpc.publicnode.com");
         assert_eq!(
-            urls[1],
+            urls[2],
             "https://lb.drpc.org/ogrpc?network=base-sepolia&dkey=c-3"
         );
-        assert_eq!(urls[3], "https://base-sepolia.g.alchemy.com/v2/a1");
+        assert_eq!(urls[4], "https://base-sepolia.g.alchemy.com/v2/a1");
+        // Each URL is known by its provider, so its budget applies.
+        assert_eq!(provider_of(&urls[2]).unwrap().name, "drpc");
+        assert_eq!(provider_of(&urls[4]).unwrap().name, "alchemy");
+        assert_eq!(provider_of(&urls[1]).unwrap().name, "publicnode");
+        assert!(provider_of("http://127.0.0.1:8545").is_none());
+        assert!(provider_of("https://sepolia.base.org.evil.com").is_none());
         // A key that would bend the URL, an unknown provider, a missing key.
         assert!(rpc_urls(&BASE_SEPOLIA, "alchemy=x@evil.com/,infura=b,drpc=c").is_err());
         assert!(rpc_urls(&BASE_SEPOLIA, "alchemy=a,infura=b,drpc=c,evil=d").is_err());

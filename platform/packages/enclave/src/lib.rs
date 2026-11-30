@@ -31,6 +31,7 @@ pub mod hold;
 pub mod jobs;
 pub mod keyholder;
 pub mod play;
+pub mod rpc;
 pub mod runner;
 pub mod settings;
 pub mod submit;

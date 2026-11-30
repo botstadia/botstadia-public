@@ -2,9 +2,15 @@
 //! the-chain): contract getters at a finalized block, acted on only when two
 //! allowlisted providers agree. Never through the api.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use botstadia_chain::abi::Results;
-use botstadia_chain::rpc::{BlockTag, Client, Http};
-use botstadia_chain::{Address, B256, U256};
+use botstadia_chain::rpc::{BlockTag, Client};
+use botstadia_chain::{Address, B256, Bytes, U256};
+
+use crate::rpc::{Guarded, Rpc, in_turn};
 
 #[allow(async_fn_in_trait)]
 pub trait ChainView {
@@ -65,7 +71,7 @@ macro_rules! first_answer {
     ($providers:expr, $p:ident => $read:expr) => {{
         let mut last = anyhow::anyhow!("no provider");
         let mut answer = None;
-        for $p in $providers.iter() {
+        for $p in $crate::rpc::in_turn(&$providers[..]) {
             match $read {
                 Ok(v) => {
                     answer = Some(v);
@@ -86,7 +92,7 @@ macro_rules! reached_by_two {
     ($providers:expr, $spread:expr, $p:ident => $read:expr) => {{
         let mut answers: Vec<u64> = Vec::new();
         let mut last = anyhow::anyhow!("no two providers answered");
-        for $p in $providers.iter() {
+        for $p in $crate::rpc::in_turn(&$providers[..]) {
             match $read {
                 Ok(v) => answers.push(v),
                 Err(e) => last = e.into(),
@@ -114,18 +120,148 @@ const HEAD_SPREAD_S: u64 = 15;
 const FINAL_SPREAD_BLOCKS: u64 = 900;
 const FINAL_SPREAD_S: u64 = 180;
 
-/// A provider's client. Short timeouts: one that hangs is left for the next.
-pub fn client(url: &str) -> Client<Http> {
-    Client::new(Http::with_timeout(url, std::time::Duration::from_secs(10)))
+/// A provider's client, through its budget and health (crate::rpc). Short
+/// timeouts: one that hangs is left for the next.
+pub fn client(url: &str) -> Rpc {
+    Client::new(Guarded::new(url, Duration::from_secs(10)))
+}
+
+// Reads shared by every view of the same providers in this process: the
+// runner's loops and each job ask the same questions, and each answer
+// holds for a while (TRUST.md#how-the-enclave-talks-to-the-chain, "Its
+// chain reads run on a fixed cadence").
+
+/// Block time moves on in seconds, and nothing waits on less: the anchor's
+/// margin is seconds, its batch window minutes.
+const HEAD_TTL: Duration = Duration::from_secs(2);
+/// Finality moves on in minutes.
+const FINAL_TTL: Duration = Duration::from_secs(10);
+/// Answers at a block number never change: kept, up to this many.
+const ANSWERS_KEPT: usize = 4_096;
+
+type Recent = Mutex<HashMap<String, (Instant, u64)>>;
+
+fn heads() -> &'static Recent {
+    static M: OnceLock<Recent> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn finals() -> &'static Recent {
+    static M: OnceLock<Recent> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn final_times() -> &'static Recent {
+    static M: OnceLock<Recent> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn answers() -> &'static Mutex<HashMap<String, Bytes>> {
+    static M: OnceLock<Mutex<HashMap<String, Bytes>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// The block that recorded each post: fixed once final.
+fn post_blocks() -> &'static Mutex<HashMap<String, u64>> {
+    static M: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Whether a view reads from two or more distinct providers.
+fn distinct(providers: &[Rpc]) -> bool {
+    providers
+        .iter()
+        .any(|p| p.transport().url() != providers[0].transport().url())
+}
+
+/// Which providers a view reads from: what its shared reads are kept under.
+fn key_of(providers: &[Rpc]) -> String {
+    providers
+        .iter()
+        .map(|p| p.transport().url())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn recent(map: &Recent, key: &str, ttl: Duration) -> Option<u64> {
+    let m = map.lock().unwrap_or_else(|e| e.into_inner());
+    m.get(key)
+        .filter(|(at, _)| at.elapsed() < ttl)
+        .map(|(_, v)| *v)
+}
+
+/// Keeps the newest: a head or finality two providers reached never goes
+/// back because another two answer next.
+fn remember(map: &Recent, key: &str, v: u64) -> u64 {
+    let mut m = map.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = m.get(key).map_or(v, |(_, old)| v.max(*old));
+    m.insert(key.to_string(), (Instant::now(), kept));
+    kept
+}
+
+/// A read two providers have reached, at most `ttl` old. Kept only where
+/// two or more distinct providers are configured, as in every image
+/// (`serving` needs two): one, perhaps listed twice, is a local chain, whose
+/// tests move time and blocks at will.
+async fn shared(
+    map: &'static Recent,
+    providers: &[Rpc],
+    key: &str,
+    ttl: Duration,
+    read: impl std::future::Future<Output = anyhow::Result<u64>>,
+) -> anyhow::Result<u64> {
+    if !distinct(providers) {
+        return read.await;
+    }
+    if let Some(v) = recent(map, key, ttl) {
+        return Ok(v);
+    }
+    Ok(remember(map, key, read.await?))
 }
 
 /// Those of `urls` serving the binding's chain, in their order: the runner
 /// acts on a provider only once it does. Never one left of several, which
-/// would answer for both from then on.
+/// would answer for both from then on. A provider this process has seen
+/// serve the chain isn't asked again for each job: its host is pinned, and
+/// one cooling down when a job starts stays in that job's view, its reads
+/// skipped only while it cools. Boot and every reconnect ask them all
+/// ([`TwoProviders::connect`]): one answering another chain is dropped
+/// until it serves ours again, and one not answering keeps what it last
+/// showed.
 pub async fn serving(urls: &[String], chain_id: u64) -> anyhow::Result<Vec<String>> {
+    serving_of(urls, chain_id, false).await
+}
+
+fn verified() -> &'static Mutex<std::collections::HashSet<(String, u64)>> {
+    static M: OnceLock<Mutex<std::collections::HashSet<(String, u64)>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+async fn serving_of(urls: &[String], chain_id: u64, ask_all: bool) -> anyhow::Result<Vec<String>> {
     let mut serving = Vec::new();
     for url in urls {
-        if client(url).chain_id().await.ok() == Some(chain_id) {
+        let seen = !ask_all
+            && verified()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&(url.clone(), chain_id));
+        let ok = seen || {
+            let answer = client(url).chain_id().await;
+            let mut v = verified().lock().unwrap_or_else(|e| e.into_inner());
+            match answer {
+                Ok(id) if id == chain_id => {
+                    v.insert((url.clone(), chain_id));
+                    true
+                }
+                // Another chain: never acted on again until it serves ours.
+                Ok(_) => {
+                    v.remove(&(url.clone(), chain_id));
+                    false
+                }
+                Err(_) => v.contains(&(url.clone(), chain_id)),
+            }
+        };
+        if ok {
             serving.push(url.clone());
         }
     }
@@ -136,24 +272,31 @@ pub async fn serving(urls: &[String], chain_id: u64) -> anyhow::Result<Vec<Strin
     Ok(serving)
 }
 
-/// The newest block time two providers have reached.
-pub async fn head_time(providers: &[Client<Http>]) -> anyhow::Result<u64> {
-    reached_by_two!(providers, HEAD_SPREAD_S, p => p.block(BlockTag::Latest).await.map(|b| b.timestamp))
+/// The newest block time two providers have reached, at most `HEAD_TTL`
+/// old.
+pub async fn head_time(providers: &[Rpc]) -> anyhow::Result<u64> {
+    shared(heads(), providers, &key_of(providers), HEAD_TTL, async {
+        reached_by_two!(providers, HEAD_SPREAD_S, p => p.block(BlockTag::Latest).await.map(|b| b.timestamp))
+    })
+    .await
 }
 
 /// The allowlisted providers. Locally both are Anvil; in an image they're
 /// pinned hostnames, each checked to serve the binding's chain id.
 pub struct TwoProviders {
-    pub providers: Vec<Client<Http>>,
+    pub providers: Vec<Rpc>,
     pub results: Address,
+    /// What its shared reads are kept under.
+    key: String,
     /// The highest finalized block this view has seen: finality never goes
     /// back, so a provider a step behind never looks like a rollback.
     finalized: std::sync::atomic::AtomicU64,
 }
 
 impl TwoProviders {
-    pub fn new(providers: Vec<Client<Http>>, results: Address) -> Self {
+    pub fn new(providers: Vec<Rpc>, results: Address) -> Self {
         Self {
+            key: format!("{}|{results:#x}", key_of(&providers)),
             providers,
             results,
             finalized: Default::default(),
@@ -161,7 +304,7 @@ impl TwoProviders {
     }
 
     pub async fn connect(urls: &[String], chain_id: u64, results: Address) -> anyhow::Result<Self> {
-        let urls = serving(urls, chain_id).await?;
+        let urls = serving_of(urls, chain_id, true).await?;
         Ok(Self::new(urls.iter().map(|u| client(u)).collect(), results))
     }
 
@@ -171,7 +314,7 @@ impl TwoProviders {
         let call = Results::anchorsCall(session);
         let mut seen: Vec<(Address, u64)> = Vec::new();
         let mut last = anyhow::anyhow!("the providers disagree on the anchor yet");
-        for p in &self.providers {
+        for p in in_turn(&self.providers) {
             let read = p.call_typed(self.results, &call, BlockTag::Latest).await;
             match read.map(|r| (r.key, r.time.to::<u64>())) {
                 // A binding two see is one: an answer of none may be behind.
@@ -218,7 +361,7 @@ impl TwoProviders {
         let call = Results::anchorCommitCall(session);
         // Any two alike, so a stuck first hides nothing.
         let mut answers: Vec<B256> = Vec::new();
-        for p in &self.providers {
+        for p in in_turn(&self.providers) {
             if let Ok(c) = p.call_typed(self.results, &call, BlockTag::Latest).await
                 && c != B256::ZERO
             {
@@ -269,20 +412,24 @@ impl TwoProviders {
     async fn agreed<C>(&self, call: &C) -> anyhow::Result<C::Return>
     where
         C: alloy_sol_types::SolCall,
-        C::Return: PartialEq + std::fmt::Debug,
     {
         let block = self.finalized_block().await?;
         self.agreed_at(call, block).await
     }
 
     /// The highest finalized block two providers have reached, never less
-    /// than this view has already seen.
+    /// than this view has already seen, at most `FINAL_TTL` old. Asked
+    /// once a cadence: every getter then reads at that number, which a
+    /// free plan that refuses the tag still serves.
     async fn finalized_block(&self) -> anyhow::Result<u64> {
         use std::sync::atomic::Ordering::Relaxed;
-        let now = reached_by_two!(self.providers, FINAL_SPREAD_BLOCKS, p => p
-            .block(BlockTag::SETTLED)
-            .await
-            .map(|b| b.number))?;
+        let now = shared(finals(), &self.providers, &self.key, FINAL_TTL, async {
+            reached_by_two!(self.providers, FINAL_SPREAD_BLOCKS, p => p
+                .block(BlockTag::SETTLED)
+                .await
+                .map(|b| b.number))
+        })
+        .await?;
         Ok(self.finalized.fetch_max(now, Relaxed).max(now))
     }
 
@@ -292,15 +439,28 @@ impl TwoProviders {
     async fn agreed_at<C>(&self, call: &C, block: u64) -> anyhow::Result<C::Return>
     where
         C: alloy_sol_types::SolCall,
-        C::Return: PartialEq + std::fmt::Debug,
     {
+        let raw = self.agreed_raw(&call.abi_encode(), block).await?;
+        Ok(C::abi_decode_returns(&raw)?)
+    }
+
+    /// The raw answer two providers agree on at `block`, kept: an answer
+    /// at a block number never changes.
+    async fn agreed_raw(&self, data: &[u8], block: u64) -> anyhow::Result<Bytes> {
+        let kept = format!("{}|{}|{block}", self.key, hex::encode(data));
+        let keeps = distinct(&self.providers);
+        if keeps
+            && let Some(a) = answers()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&kept)
+        {
+            return Ok(a.clone());
+        }
         let mut answers = Vec::with_capacity(2);
         let mut last_error = None;
-        for p in &self.providers {
-            match p
-                .call_typed(self.results, call, BlockTag::Number(block))
-                .await
-            {
+        for p in in_turn(&self.providers) {
+            match p.call(self.results, data, BlockTag::Number(block)).await {
                 Ok(v) => answers.push(v),
                 Err(e) => last_error = Some(e),
             }
@@ -310,17 +470,22 @@ impl TwoProviders {
         }
         if self.providers.len() == 1 && answers.len() == 1 {
             let again = self.providers[0]
-                .call_typed(self.results, call, BlockTag::Number(block))
+                .call(self.results, data, BlockTag::Number(block))
                 .await?;
             answers.push(again);
         }
-        match (answers.pop(), answers.pop()) {
-            (Some(y), Some(x)) => {
-                anyhow::ensure!(x == y, "the providers disagree");
-                Ok(x)
+        let (Some(y), Some(x)) = (answers.pop(), answers.pop()) else {
+            return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no two providers answered")));
+        };
+        anyhow::ensure!(x == y, "the providers disagree");
+        if keeps {
+            let mut all = answers_lock();
+            if all.len() >= ANSWERS_KEPT {
+                all.clear();
             }
-            _ => Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no two providers answered"))),
+            all.insert(kept, x.clone());
         }
+        Ok(x)
     }
 
     /// The post count at `block`, agreed: zero before the contract existed,
@@ -329,31 +494,25 @@ impl TwoProviders {
     /// session's hold failed decoding the empty answer).
     async fn post_count_at(&self, block: u64) -> anyhow::Result<u64> {
         use alloy_sol_types::SolCall;
-        let data = Results::postCountCall {}.abi_encode();
-        let mut answers = Vec::with_capacity(2);
-        let mut last_error = None;
-        for p in &self.providers {
-            match p.call(self.results, &data, BlockTag::Number(block)).await {
-                Ok(v) => answers.push(v),
-                Err(e) => last_error = Some(e),
-            }
-            if answers.len() == 2 {
-                break;
-            }
-        }
-        if self.providers.len() == 1 && answers.len() == 1 {
-            answers.push(answers[0].clone());
-        }
-        let (Some(y), Some(x)) = (answers.pop(), answers.pop()) else {
-            return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no two providers answered")));
-        };
-        anyhow::ensure!(x == y, "the providers disagree");
-        post_count_of(&x)
+        let raw = self
+            .agreed_raw(&Results::postCountCall {}.abi_encode(), block)
+            .await?;
+        post_count_of(&raw)
     }
 
     /// The block that recorded post `number`: the first whose post count
-    /// reaches it, found by bisection at finalized blocks.
+    /// reaches it, found by bisection at finalized blocks, and kept.
     async fn post_block(&self, number: u64) -> anyhow::Result<u64> {
+        let kept = format!("{}|{number}", self.key);
+        let keeps = distinct(&self.providers);
+        if keeps
+            && let Some(b) = post_blocks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&kept)
+        {
+            return Ok(*b);
+        }
         let mut hi = self.finalized_block().await?;
         anyhow::ensure!(
             self.post_count_at(hi).await? >= number,
@@ -368,8 +527,18 @@ impl TwoProviders {
                 lo = mid + 1;
             }
         }
+        if keeps {
+            post_blocks()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(kept, lo);
+        }
         Ok(lo)
     }
+}
+
+fn answers_lock() -> std::sync::MutexGuard<'static, HashMap<String, Bytes>> {
+    answers().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl ChainView for TwoProviders {
@@ -453,10 +622,19 @@ impl ChainView for TwoProviders {
 
     async fn head_times(&self) -> anyhow::Result<(u64, u64)> {
         let latest = head_time(&self.providers).await?;
-        let finalized = reached_by_two!(self.providers, FINAL_SPREAD_S, p => p
-            .block(BlockTag::SETTLED)
-            .await
-            .map(|b| b.timestamp))?;
+        let finalized = shared(
+            final_times(),
+            &self.providers,
+            &self.key,
+            FINAL_TTL,
+            async {
+                reached_by_two!(self.providers, FINAL_SPREAD_S, p => p
+                .block(BlockTag::SETTLED)
+                .await
+                .map(|b| b.timestamp))
+            },
+        )
+        .await?;
         Ok((latest, finalized))
     }
 
