@@ -568,6 +568,10 @@ pub struct WalletsMine {
     /// A wallet whose bind is waiting (a first bind's or a rebind's wait).
     #[serde(default)]
     pub waiting: Option<String>,
+    /// When that wait ends, unix ms: a new rebind started before then
+    /// replaces it, and its wait starts again.
+    #[serde(default)]
+    pub waiting_effective_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

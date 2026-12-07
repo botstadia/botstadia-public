@@ -1,6 +1,6 @@
 //! Talking to BotStadia: `login`, `key`, `upload`, `status`, `rekey`,
-//! `confirm-wallet` and `sign` (BOTS.md#builder-tooling), with their
-//! arguments, shared by the CLI and the standalone tool.
+//! `confirm-wallet`, `retire` and `sign` (BOTS.md#builder-tooling), with
+//! their arguments, shared by the CLI and the standalone tool.
 
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ use botstadia_chain::rpc::{Client, Http};
 use botstadia_shared::api::Empty;
 use botstadia_shared::platform::*;
 
-use super::{Settings, api, config, program};
+use super::{Settings, api, config, program, when};
 use crate::author::AuthorKey;
 use crate::proof::{self, Expect};
 use crate::seal::{self, Sealed};
@@ -159,7 +159,7 @@ fn bundle_key(s: &Settings) -> Result<proof::Checked> {
 
 fn print_notices(notices: &[String]) {
     for n in notices {
-        println!("! {n}");
+        println!("! {}", when::notice(n));
     }
 }
 
@@ -222,7 +222,10 @@ pub fn status() -> Result<()> {
         if st.earning { "earning" } else { "not earning" }
     );
     for b in &st.bots {
-        let mut line = format!("{}  {}  {}  {}", b.name, b.arena_id, b.state, b.digest);
+        let mut line = format!(
+            "{}  {}  {}  {}  {}",
+            b.name, b.id, b.arena_id, b.state, b.digest
+        );
         if let Some(w) = &b.warmup {
             line.push_str(&format!("  warm-up: {w}"));
         }
@@ -233,7 +236,7 @@ pub fn status() -> Result<()> {
             line.push_str(&format!("  awaiting a rekey: run `{} rekey`", program()));
         }
         if let Some(at) = b.retiring_at {
-            line.push_str(&format!("  retiring at {at}"));
+            line.push_str(&format!("  retiring {}", when::local(at)));
         }
         println!("{line}");
     }
@@ -343,54 +346,172 @@ pub fn confirm_wallet(args: ConfirmWalletArgs) -> Result<()> {
 }
 
 #[derive(Debug, clap::Args)]
-pub struct SignArgs {
-    /// `start` or `stop` the bot's retirement, or `code-exposed`: mark the
-    /// bot code-exposed because its author key leaked (sent at once).
-    pub action: String,
-    /// The bot's id, as the site shows it.
-    #[arg(long)]
+pub struct RetireArgs {
+    /// The bot: its id, as `status` and the site's Your bots list it, or its
+    /// name on this account.
     pub bot: String,
-    /// The request id the site gave for this retirement.
-    #[arg(long, default_value = "")]
-    pub request: String,
+    /// Stop its waiting retirement instead: any, however it was started.
+    #[arg(long)]
+    pub stop: bool,
     /// Don't ask before signing (for scripts that already showed the text).
     #[arg(long)]
     pub yes: bool,
 }
 
-/// The author key's signature (EIP-191, 0x hex), on stdout, over a request
-/// to start or stop a bot's retirement: the signing command
-/// (TRUST.md#bundle-encryption). It signs only that message, which names the
-/// bot and the request, so its signature can't be replayed or stand for
-/// anything else; it never signs text it's handed, which a phisher could
-/// word as something else (a wallet bind, say).
-pub fn sign(args: SignArgs) -> Result<()> {
-    if args.action == "code-exposed" {
-        return code_exposed(args);
+/// A fresh request id, so a retirement's signature is good once.
+fn fresh_request() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("no randomness: {e}"))?;
+    Ok(hex::encode(bytes))
+}
+
+/// The author key's signed request to start (or stop) a bot's retirement,
+/// over exactly the message the api checks
+/// ([`botstadia_shared::platform::retirement_message`]).
+pub fn retirement_request(
+    key: &AuthorKey,
+    bot_id: &str,
+    stop: bool,
+    request: &str,
+) -> Result<(String, RetireSigned)> {
+    let action = if stop { "stop" } else { "start" };
+    let message = retirement_message(action, bot_id, request);
+    let signature = key.sign(&message)?;
+    Ok((
+        message,
+        RetireSigned {
+            bot_id: bot_id.to_string(),
+            request: request.to_string(),
+            signature,
+        },
+    ))
+}
+
+/// Whether `bot` reads as a bot's id: 32 hex digits, in either case.
+fn looks_like_id(bot: &str) -> bool {
+    bot.len() == 32 && bot.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A bot named by its id or, where this machine is signed in, by its name on
+/// the account. An id is taken as it stands, with no api call, so a builder
+/// who has lost the account needs no api key. A name is looked for among the
+/// bots it could apply to: one still playing to start a retirement
+/// (verifying or active), any not retired to stop one.
+fn bot_id_of(s: &Settings, bot: &str, stop: bool) -> Result<String> {
+    if looks_like_id(bot) {
+        // As the api makes them: lower-case hex.
+        return Ok(bot.to_ascii_lowercase());
     }
-    let action = match args.action.as_str() {
-        "start" | "stop" => args.action.as_str(),
-        other => bail!("`{other}` isn't an action: start, stop or code-exposed"),
+    let Ok(status) = s
+        .api_key()
+        .and_then(|_| api::call::<BuilderStatusGet>(s, &Empty {}))
+    else {
+        return Ok(bot.to_string());
     };
-    anyhow::ensure!(
-        !args.request.is_empty(),
-        "a retirement's signature needs the site's --request"
-    );
-    let message = botstadia_shared::platform::retirement_message(action, &args.bot, &args.request);
+    let named: Vec<&BotStatus> = status
+        .bots
+        .iter()
+        .filter(|b| b.name == bot)
+        .filter(|b| {
+            if stop {
+                b.state != "retired"
+            } else {
+                matches!(b.state.as_str(), "verifying" | "active")
+            }
+        })
+        .collect();
+    match named.as_slice() {
+        [] => Ok(bot.to_string()),
+        [one] => Ok(one.id.clone()),
+        many => bail!(
+            "{} bots on this account are called {bot}: name one by its id ({})",
+            many.len(),
+            many.iter()
+                .map(|b| b.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Start or stop a bot's retirement with its author key
+/// (MONEY.md#retiring-a-bot, TRUST.md#bundle-encryption), with or without the
+/// account: the signature alone names the bot, so no api key is sent, and an
+/// api key could never retire a bot anyway. It signs only that message,
+/// which names the bot and a fresh request id, so its signature can't be
+/// replayed or stand for anything else; it never signs text it's handed,
+/// which a phisher could word as something else (a wallet bind, say).
+pub fn retire(args: RetireArgs) -> Result<()> {
+    let s = Settings::load()?;
     let key = existing_key()?;
-    // The prompt on stderr: stdout carries only the signature.
-    eprintln!("Sign with author key {}:\n\n{message}\n", key.address());
-    eprintln!("Don't go on if you didn't start this on the site yourself.");
+    let bot = bot_id_of(&s, &args.bot, args.stop)?;
+    let (message, signed) = retirement_request(&key, &bot, args.stop, &fresh_request()?)?;
+    println!("Sign with author key {}:\n\n{message}\n", key.address());
+    if args.stop {
+        println!("This stops every retirement waiting on bot {bot}, however it was started.");
+    } else {
+        println!(
+            "Bot {bot} keeps playing through the waiting period, then retires for good at the first field freeze after it \
+             (a bot in a running week plays that week out). Only this author key can stop it."
+        );
+        println!("Don't go on if you didn't mean to retire it.");
+    }
     if !args.yes {
         if !config::interactive() {
             bail!("run it interactively, or pass --yes once you've checked the text");
         }
-        if !config::ask("Sign? [y/N] ")?.eq_ignore_ascii_case("y") {
+        let ask = if args.stop {
+            "Stop its retirement? [y/N] "
+        } else {
+            "Retire it? [y/N] "
+        };
+        if !config::ask(ask)?.eq_ignore_ascii_case("y") {
             bail!("not signed");
         }
     }
-    println!("{}", key.sign(&message)?);
+    let state: RetirementState = if args.stop {
+        api::call_public::<RetireStopByAuthor>(&s, &signed)?
+    } else {
+        api::call_public::<RetireByAuthor>(&s, &signed)?
+    };
+    match (args.stop, state.state.as_str()) {
+        (true, _) => println!("Stopped: {bot} keeps playing."),
+        (false, "done") => println!("Done: {bot} is retired."),
+        (false, _) => println!(
+            "Started: {bot} retires at the first field freeze after {}, and plays out any week it's in. To stop it: `{} retire {bot} --stop`.",
+            when::local(state.effective_at),
+            program()
+        ),
+    }
     Ok(())
+}
+
+#[derive(Debug, clap::Args)]
+pub struct SignArgs {
+    /// `code-exposed`: mark the bot code-exposed because its author key
+    /// leaked (sent at once). `start` and `stop` are `retire`'s, kept for
+    /// those used to them.
+    pub action: String,
+    /// The bot's id, as `status` and the site list it.
+    #[arg(long)]
+    pub bot: String,
+    /// Don't ask before signing (for scripts that already showed the text).
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// Sign with the author key and send it: marking a bot code-exposed, or
+/// (as `retire`) starting or stopping its retirement.
+pub fn sign(args: SignArgs) -> Result<()> {
+    match args.action.as_str() {
+        "code-exposed" => code_exposed(args),
+        "start" | "stop" => retire(RetireArgs {
+            stop: args.action == "stop",
+            bot: args.bot,
+            yes: args.yes,
+        }),
+        other => bail!("`{other}` isn't an action: code-exposed (or start or stop, as `retire`)"),
+    }
 }
 
 /// Mark a bot code-exposed with its author key, because that key leaked
@@ -478,4 +599,45 @@ pub fn bundle(args: BundleArgs) -> Result<()> {
     std::fs::write(&args.out, &zip).with_context(|| format!("writing {}", args.out.display()))?;
     println!("{} · {}", args.out.display(), crate::digest(&zip));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `retire` posts is the author key's signature over exactly the
+    /// message the api checks, naming the bot and the request.
+    #[test]
+    fn a_retirement_request_is_signed_over_the_api_s_message() {
+        let key = AuthorKey::from_secret([7; 32]);
+        for stop in [false, true] {
+            let (message, signed) = retirement_request(&key, "bot-1", stop, "req-9").unwrap();
+            let action = if stop { "stop" } else { "start" };
+            assert_eq!(message, retirement_message(action, "bot-1", "req-9"));
+            assert_eq!(
+                (signed.bot_id.as_str(), signed.request.as_str()),
+                ("bot-1", "req-9")
+            );
+            let signature: botstadia_chain::Bytes = signed.signature.parse().unwrap();
+            let signer =
+                botstadia_chain::sign::recover_low_s(message.as_bytes(), &signature).unwrap();
+            assert_eq!(format!("{signer:#x}"), key.address().to_lowercase());
+        }
+    }
+
+    /// An id is sent as it stands, with no api call; a name is looked up.
+    #[test]
+    fn a_bot_id_is_known_by_its_shape() {
+        assert!(looks_like_id("0123456789abcdef0123456789ABCDEF"));
+        assert!(!looks_like_id("Mantis"));
+        assert!(!looks_like_id("0123456789abcdef0123456789abcde"));
+        assert!(!looks_like_id("0123456789abcdef0123456789abcdeg"));
+    }
+
+    #[test]
+    fn each_request_id_is_fresh() {
+        let (a, b) = (fresh_request().unwrap(), fresh_request().unwrap());
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+    }
 }
