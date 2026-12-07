@@ -126,8 +126,8 @@ pub async fn key_and_arena(api: &InProcess, public: [u8; 32], arena_digest: &str
     use botstadia_backend::db::Db;
     api.db
         .execute(
-            "INSERT INTO arenas (digest, arena_id, version, payload_schema, declaration_json, admin_signature, published_at, posted_in, posted_at) VALUES (?1, 'racing', '1', 1, '{}', '0x', 1, 1, 1)",
-            &[arena_digest.into()],
+            "INSERT INTO arenas (digest, arena_id, version, payload_schema, declaration_json, admin_signature, published_at, posted_in, posted_contract, posted_at) VALUES (?1, 'racing', '1', 1, '{}', '0x', 1, 1, ?2, 1)",
+            &[arena_digest.into(), format!("{:#x}", results()).into()],
         )
         .await
         .unwrap();

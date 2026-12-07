@@ -182,7 +182,7 @@ contract StandingOrdersTest is Base {
     function test_an_old_order_filled_by_a_stranger_into_an_old_contract_pool_after_a_redeploy() public {
         setOrder(bot(0), USDC, 3);
         Session memory s = newSession(2);
-        Settlement next = new Settlement(results, usdc, admin, treasury, STATEMENT);
+        Settlement next = new Settlement(results, usdc, treasury, STATEMENT);
         StandingOrders nextOrders = new StandingOrders(next);
         assertEq(address(nextOrders.SETTLEMENT()), address(next));
         fillOne(stranger, owner, s, bot(0), true);

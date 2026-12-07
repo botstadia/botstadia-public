@@ -46,7 +46,7 @@ contract Deploy is Script {
         vm.startBroadcast(vm.envUint("CHAIN_DEPLOYER_KEY"));
         IERC20 token = local ? IERC20(address(new MockUSDC())) : IERC20(vm.envAddress("CHAIN_TOKEN"));
         Results results = newResults(target, admin, operator, projectId, predecessors, cutoffs);
-        Settlement settlement = new Settlement(results, token, admin, treasury, statement);
+        Settlement settlement = new Settlement(results, token, treasury, statement);
         StandingOrders orders = new StandingOrders(settlement);
         address groth16 = vm.envOr("CHAIN_GROTH16_VERIFIER", address(0));
         if (groth16 == address(0)) {

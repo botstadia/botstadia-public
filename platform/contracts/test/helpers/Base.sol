@@ -56,7 +56,7 @@ abstract contract Base is Test {
         enclave2 = vm.addr(enclave2Pk);
         usdc = new MockUSDC();
         results = new Results(admin, operator, PROJECT, new address[](0), new uint256[](0));
-        settlement = new Settlement(results, usdc, admin, treasury, STATEMENT);
+        settlement = new Settlement(results, usdc, treasury, STATEMENT);
         orders = new StandingOrders(settlement);
         mockVerifier = new RiscZeroMockVerifier(SELECTOR);
         verifierKey = results.verifierId(address(mockVerifier), GUEST);

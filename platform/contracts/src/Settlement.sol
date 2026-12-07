@@ -97,7 +97,6 @@ contract Settlement is EIP712, ReentrancyGuard {
 
     // ------------------------------------------------------------------- state
 
-    address public admin;
     address public treasury;
     bool public bettingOn;
     bool public renounced;
@@ -202,21 +201,27 @@ contract Settlement is EIP712, ReentrancyGuard {
     constructor(
         Results results,
         IERC20 token,
-        address admin_,
         address treasury_,
         bytes32 statement
     ) EIP712("BotStadia Settlement", "1") {
-        require(admin_ != address(0) && treasury_ != address(0), "zero address");
+        require(treasury_ != address(0), "zero address");
         RESULTS = results;
         TOKEN = token;
-        admin = admin_;
         treasury = treasury_;
         STATEMENT = statement;
         // Deploys with betting off (TRUST.md#admin-powers).
     }
 
+    /// The admin key is the results contract's (TRUST.md#admin-powers: one
+    /// key, and whoever holds it gets every power in the table), so a
+    /// transfer there moves this contract's gates with it. Renouncing here
+    /// freezes this contract's gates alone, for good.
+    function admin() public view returns (address) {
+        return renounced ? address(0) : RESULTS.admin();
+    }
+
     modifier onlyAdmin() {
-        if (msg.sender != admin || renounced) revert NotAdmin();
+        if (renounced || msg.sender != RESULTS.admin()) revert NotAdmin();
         _;
     }
 
@@ -240,7 +245,6 @@ contract Settlement is EIP712, ReentrancyGuard {
     function renounce() external onlyAdmin {
         renounced = true;
         bettingOn = false;
-        admin = address(0);
         emit BettingSwitched(false);
         emit Renounced();
     }
