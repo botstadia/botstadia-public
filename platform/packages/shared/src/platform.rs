@@ -1146,6 +1146,10 @@ pub struct LadderQuery {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NumberQuery {
     pub number: String,
+    /// The results contract whose post it is (each numbers its own); the
+    /// binding in force when absent.
+    #[serde(default)]
+    pub contract: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1159,6 +1163,10 @@ pub struct WeeksQuery {
 pub struct RangeQuery {
     pub from: String,
     pub to: String,
+    /// The results contract whose posts they are; the binding in force when
+    /// absent.
+    #[serde(default)]
+    pub contract: Option<String>,
 }
 
 type Json = serde_json::Value;
@@ -1247,6 +1255,7 @@ mod tests {
             takes_key::<FollowSet>(),
             takes_key::<NoticeOptOutPost>(),
             takes_key::<GeoGet>(),
+            takes_key::<PublicBettingGet>(),
             takes_key::<BotCodeExposed>(),
             takes_key::<WalletRebindCancelSigned>(),
             takes_key::<TakeBackNonceGet>(),
@@ -1439,6 +1448,28 @@ pub fn geo(excluded: &str, sanctioned: &str, country: Option<&str>, region: Opti
 endpoint!(
     /// What the caller's place allows, for the site's refusals.
     GeoGet, Get, "/geo", Public, Empty => Geo
+);
+
+// --- the betting switch (TRUST.md#admin-powers) ---------------------------------
+
+/// Whether betting is on, read from the settlement contract's own switch
+/// (`bettingOn`). The closed beta runs with it off: the site offers no bet,
+/// wallet or money flow, and switching it on brings them back with no new
+/// build (HIGH-LEVEL-BRIEF.md, "Are account wallets offered before betting
+/// is switched on?").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Betting {
+    /// The settlement contract takes bets now.
+    pub on: bool,
+    /// The target's contracts are deployed. Prod has none until mainnet,
+    /// and betting is off there.
+    pub chain: bool,
+}
+
+endpoint!(
+    /// The settlement contract's betting switch, read at most once a minute
+    /// and cacheable for as long.
+    PublicBettingGet, Get, "/public/betting", Public, Empty => Betting
 );
 
 #[cfg(test)]

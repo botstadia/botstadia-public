@@ -3,7 +3,8 @@
 //! The key (`SEND_KEY`) and the RPC URL (`SEND_RPC`, which may carry a
 //! provider key) come from the environment, never the command line, where
 //! any process could read them. The testnet's admin tasks use it with its hot
-//! admin key (`task chain:admin-testnet`).
+//! admin key (`task chain:admin-testnet`). `SEND_VALUE` (wei, optional) sends
+//! ETH in a plain transfer (calldata `0x`; `task chain:fund-devnet`).
 
 use std::time::Duration;
 
@@ -22,6 +23,14 @@ async fn main() -> anyhow::Result<()> {
     let data = hex::decode(data.trim_start_matches("0x")).context("the calldata")?;
     let key = Key::from_hex(&std::env::var("SEND_KEY").context("SEND_KEY")?)?;
     let rpc = Client::new(Http::new(std::env::var("SEND_RPC").context("SEND_RPC")?));
+    let value = match std::env::var("SEND_VALUE") {
+        Ok(v) if !v.is_empty() => v.parse::<U256>().context("SEND_VALUE, in wei")?,
+        _ => U256::ZERO,
+    };
+    ensure!(
+        value.is_zero() || data.is_empty(),
+        "ETH goes only in a plain transfer, with no calldata"
+    );
     let chain_id = rpc.chain_id().await?;
     let nonce = rpc.nonce(key.address(), BlockTag::Latest).await?;
     let gas = rpc.estimate_gas(key.address(), to, &data).await?;
@@ -35,11 +44,7 @@ async fn main() -> anyhow::Result<()> {
             max_fee_per_gas: price * 2,
             max_priority_fee_per_gas: price,
         },
-        &tx::Call {
-            to,
-            data,
-            value: U256::ZERO,
-        },
+        &tx::Call { to, data, value },
     )?;
     rpc.send_raw(&signed.raw).await?;
     for _ in 0..120 {

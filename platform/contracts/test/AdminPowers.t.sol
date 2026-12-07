@@ -65,6 +65,14 @@ contract AdminPowersTest is Base {
         skip(2 days);
         results.acceptAdmin();
         assertEq(results.admin(), next);
+        // One key: the settlement contract's gates moved with it.
+        assertEq(settlement.admin(), next);
+        vm.prank(admin);
+        vm.expectRevert(Settlement.NotAdmin.selector);
+        settlement.setBetting(false);
+        vm.prank(next);
+        settlement.setBetting(false);
+        assertFalse(settlement.bettingOn());
     }
 
     function test_a_pending_action_can_be_withdrawn_but_not_once_in_effect() public {
@@ -169,7 +177,7 @@ contract AdminPowersTest is Base {
     }
 
     function test_betting_is_switched_off_and_on_by_the_admin_and_the_contract_deploys_off() public {
-        Settlement fresh = new Settlement(results, usdc, admin, treasury, STATEMENT);
+        Settlement fresh = new Settlement(results, usdc, treasury, STATEMENT);
         assertFalse(fresh.bettingOn());
         vm.prank(admin);
         settlement.setBetting(false);

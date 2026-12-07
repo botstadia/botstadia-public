@@ -65,7 +65,12 @@ impl Guarded {
 impl Transport for Guarded {
     async fn post(&self, body: String) -> anyhow::Result<String> {
         let tag = asks_a_tag(&body);
-        match health().admit(&self.url, tag, Instant::now()) {
+        let max_wait = if reads_old_state(&body) {
+            ARCHIVE_MAX_WAIT
+        } else {
+            MAX_WAIT
+        };
+        match health().admit_within(&self.url, tag, max_wait, Instant::now()) {
             Admit::Go => {}
             // Its next token is seconds away: waited for, so a busy moment
             // slows a read rather than failing it.
@@ -154,6 +159,40 @@ pub enum Admit {
 /// The longest a read waits for a provider's next token before going on to
 /// the next provider.
 const MAX_WAIT: Duration = Duration::from_secs(3);
+
+/// The same for a read of state at a numbered block, such as a hold's
+/// ratings at its post's block: few providers serve old state (PublicNode
+/// prunes it), so waiting for a keyed one's token beats giving the job back.
+/// Found on the testnet 2026-12-02: a busy minute gave a four-bot race back.
+const ARCHIVE_MAX_WAIT: Duration = Duration::from_secs(20);
+
+/// Whether a request reads state at a numbered block (an `eth_call` and the
+/// like whose block parameter is a number, not a tag), in a batch or alone.
+fn reads_old_state(body: &str) -> bool {
+    fn one(req: &Value) -> bool {
+        let state_read = matches!(
+            req["method"].as_str(),
+            Some(
+                "eth_call"
+                    | "eth_getBalance"
+                    | "eth_getStorageAt"
+                    | "eth_getCode"
+                    | "eth_getTransactionCount"
+            )
+        );
+        let numbered = req["params"]
+            .as_array()
+            .and_then(|p| p.last())
+            .and_then(|b| b.as_str().or_else(|| b["blockNumber"].as_str()))
+            .is_some_and(|b| b.starts_with("0x"));
+        state_read && numbered
+    }
+    match serde_json::from_str::<Value>(body) {
+        Ok(Value::Array(reqs)) => reqs.iter().any(one),
+        Ok(req) => one(&req),
+        Err(_) => false,
+    }
+}
 
 /// A 200 whose JSON-RPC error is the provider's limit, not the node's.
 fn classify_body(text: &str) -> Answer {
@@ -293,6 +332,11 @@ impl Health {
     /// Whether a provider may be asked now, spending (or owing) a token if
     /// it may.
     pub fn admit(&self, url: &str, tag: bool, now: Instant) -> Admit {
+        self.admit_within(url, tag, MAX_WAIT, now)
+    }
+
+    /// As [`Health::admit`], waiting up to `max_wait` for a token.
+    pub fn admit_within(&self, url: &str, tag: bool, max_wait: Duration, now: Instant) -> Admit {
         let mut all = self.by_url.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = all.get_mut(url) else {
             return Admit::Go;
@@ -308,7 +352,7 @@ impl Health {
             if s.tokens >= 1.0 {
                 s.tokens -= 1.0;
                 Admit::Go
-            } else if wait <= MAX_WAIT {
+            } else if wait <= max_wait {
                 // Owed: the next caller waits behind it.
                 s.tokens -= 1.0;
                 Admit::Wait(wait)
@@ -469,6 +513,49 @@ mod tests {
         assert_eq!(h.admit(&u, false, later), Admit::Go);
         assert_eq!(h.admit(&u, false, later), Admit::Go);
         assert_eq!(h.admit(&u, false, later), Admit::Wait(s(1)));
+    }
+
+    #[test]
+    fn a_read_of_old_state_waits_longer_for_a_token() {
+        let at = |method: &str, block: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[{{"to":"0x1"}},"{block}"]}}"#
+            )
+        };
+        assert!(reads_old_state(&at("eth_call", "0x41b5a3e")));
+        assert!(!reads_old_state(&at("eth_call", "latest")));
+        assert!(!reads_old_state(&at("eth_call", "finalized")));
+        assert!(!reads_old_state(
+            r#"{"method":"eth_getBlockByNumber","params":["0x41b5a3e",false]}"#
+        ));
+        assert!(reads_old_state(&format!(
+            "[{},{}]",
+            at("eth_chainId", "latest"),
+            at("eth_getBalance", "0x10")
+        )));
+        assert!(!reads_old_state("not json"));
+
+        let h = Health::default();
+        let u = url(9);
+        h.register(
+            &u,
+            "p",
+            Some(Budget {
+                per_min: 60,
+                burst: 1,
+            }),
+        );
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        assert_eq!(h.admit(&u, false, t), Admit::Go);
+        for owed in 1..=3 {
+            assert_eq!(h.admit(&u, false, t), Admit::Wait(s(owed)));
+        }
+        assert_eq!(h.admit(&u, false, t), Admit::Skip("over its budget"));
+        assert_eq!(
+            h.admit_within(&u, false, ARCHIVE_MAX_WAIT, t),
+            Admit::Wait(s(4))
+        );
     }
 
     #[test]

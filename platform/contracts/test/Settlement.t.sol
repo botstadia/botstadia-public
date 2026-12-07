@@ -502,7 +502,7 @@ contract SettlementTest is Base {
     }
 
     function test_a_testnet_statement_is_useless_on_another_contract() public {
-        Settlement other = new Settlement(results, usdc, admin, treasury, STATEMENT);
+        Settlement other = new Settlement(results, usdc, treasury, STATEMENT);
         (address wallet, uint256 pk) = makeAddrAndKey("eoa");
         (uint8 v, bytes32 r, bytes32 sg) = vm.sign(pk, settlement.statementDigest(wallet));
         vm.expectRevert(Settlement.BadSignature.selector);
@@ -514,7 +514,7 @@ contract SettlementTest is Base {
     function test_a_settlement_redeploy_keeps_old_pools_on_their_contract_and_new_ones_on_the_new() public {
         Session memory before = newSession(2);
         bet(alice, before, 0, 10 * USDC);
-        Settlement next = new Settlement(results, usdc, admin, treasury, STATEMENT);
+        Settlement next = new Settlement(results, usdc, treasury, STATEMENT);
         vm.prank(admin);
         next.setBetting(true);
         Session memory afterSwitch = newSession(2);

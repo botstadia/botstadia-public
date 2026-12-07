@@ -102,9 +102,26 @@ pub const POST_LOOKBACK_S: u64 = 7 * 24 * 60 * 60;
 /// head.
 pub const DEVNET: bool = matches!(TARGET, Target::Devnet);
 
-/// Our GCP project id, as attestation tokens name it (SETUP: one project
-/// for testnet and prod; the chain binding keeps them apart).
-pub const PROJECT: &str = "botstadia";
+/// Our GCP project id, as attestation tokens name it: the testnet's and the
+/// devnet's machines share `botstadia` (their chain bindings keep them
+/// apart); prod's run in a project of their own, `CHAIN_PROJECT_ID_PROD` in
+/// config.yml, which a test ties to [`PROJECT_PROD`].
+pub const PROJECT: &str = project(TARGET);
+
+/// The testnet's and the devnet's project (`CHAIN_PROJECT_ID_TESTNET`).
+pub const PROJECT_SEPOLIA: &str = "botstadia";
+
+/// Prod's project (`CHAIN_PROJECT_ID_PROD`): "UNSET" until it exists, and a
+/// prod image built before then serves no chain ([`chains`]).
+pub const PROJECT_PROD: &str = "UNSET";
+
+/// A target's project.
+pub const fn project(target: Target) -> &'static str {
+    match target {
+        Target::Prod => PROJECT_PROD,
+        Target::Testnet | Target::Devnet => PROJECT_SEPOLIA,
+    }
+}
 
 /// The CDN host arenas and seed bots come from, each file checked against
 /// its named digest (TRUST.md#arenas).
@@ -190,14 +207,62 @@ pub const BASE_SEPOLIA: ChainConstants = ChainConstants {
     guest_image_id: GUEST_IMAGE_ID,
 };
 
+/// Base mainnet's Groth16 verifier (`CHAIN_PROD_GROTH16_VERIFIER`): "UNSET"
+/// until prod's contracts are deployed. A test ties it to config.yml.
+pub const MAINNET_VERIFIER: &str = "UNSET";
+
+/// Base mainnet: prod. The same providers on their mainnet hosts, each held
+/// to the same budget (one key's tier covers every network it's enabled
+/// for, so the testnet's and prod's machines share it: OPERATIONS.md#rpc-
+/// providers).
+pub const BASE_MAINNET: ChainConstants = ChainConstants {
+    chain_id: 8453,
+    providers: &[
+        Provider {
+            name: "base",
+            url: "https://mainnet.base.org",
+            budget: budget(300, 30),
+        },
+        Provider {
+            name: "publicnode",
+            url: "https://base-rpc.publicnode.com",
+            budget: budget(300, 30),
+        },
+        Provider {
+            name: "drpc",
+            url: "https://lb.drpc.org/ogrpc?network=base&dkey={key}",
+            budget: budget(17, 10),
+        },
+        Provider {
+            name: "infura",
+            url: "https://base-mainnet.infura.io/v3/{key}",
+            budget: budget(8, 4),
+        },
+        Provider {
+            name: "alchemy",
+            url: "https://base-mainnet.g.alchemy.com/v2/{key}",
+            budget: budget(8, 5),
+        },
+    ],
+    verifier: MAINNET_VERIFIER,
+    guest_image_id: GUEST_IMAGE_ID,
+};
+
+/// Whether a constant is still "UNSET" (a `const fn`, for [`chains`]).
+const fn is_unset(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5 && b[0] == b'U' && b[1] == b'N' && b[2] == b'S' && b[3] == b'E' && b[4] == b'T'
+}
+
 /// The chains a target's image serves: Base Sepolia for the testnet and
-/// the devnet, and none for prod until its contracts are deployed (its
-/// verifier goes here then, and a new image is approved through the
-/// timelock).
+/// the devnet, and Base mainnet for prod once its verifier and project are
+/// set (session 3 of the mainnet plans: the contracts deploy first, then
+/// prod's image is built with them and approved through the timelock).
 pub const fn chains(target: Target) -> &'static [ChainConstants] {
     match target {
         Target::Testnet | Target::Devnet => &[BASE_SEPOLIA],
-        Target::Prod => &[],
+        Target::Prod if is_unset(MAINNET_VERIFIER) || is_unset(PROJECT_PROD) => &[],
+        Target::Prod => &[BASE_MAINNET],
     }
 }
 
@@ -214,10 +279,9 @@ pub fn chain(chain_id: u64) -> anyhow::Result<&'static ChainConstants> {
 
 /// The allowlisted provider a URL is, by its host and path before the key.
 pub fn provider_of(url: &str) -> Option<&'static Provider> {
-    // Every chain any target's image serves: prod's mainnet once it's added.
-    chains(Target::Testnet)
+    // Every chain any target's image serves.
+    [BASE_SEPOLIA, BASE_MAINNET]
         .iter()
-        .chain(chains(Target::Prod))
         .flat_map(|c| c.providers)
         .find(|p| {
             let fixed = p.url.split("{key}").next().unwrap_or(p.url);
@@ -318,6 +382,25 @@ mod constant_tests {
         assert!(BASE_SEPOLIA.providers.len() >= 3);
     }
 
+    /// Prod's image serves mainnet only once its verifier and project are
+    /// set, and mainnet's providers are mainnet's hosts.
+    #[test]
+    fn prod_serves_mainnet_only_once_it_is_set() {
+        assert_eq!(
+            chains(Target::Prod).is_empty(),
+            is_unset(MAINNET_VERIFIER) || is_unset(PROJECT_PROD)
+        );
+        assert!(is_unset("UNSET") && !is_unset("botstadia") && !is_unset("UNSE"));
+        for p in BASE_MAINNET.providers {
+            assert!(!p.url.contains("sepolia"), "{}", p.url);
+            assert!(
+                provider_of(&p.url.replace("{key}", "k")).is_some(),
+                "{}",
+                p.url
+            );
+        }
+    }
+
     /// The image's constants are the ones config.yml deploys with.
     #[test]
     fn the_constants_match_config_yml() {
@@ -335,7 +418,11 @@ mod constant_tests {
             BASE_SEPOLIA.verifier
         );
         assert_eq!(value("CHAIN_ID_TESTNET"), BASE_SEPOLIA.chain_id.to_string());
-        assert_eq!(value("CHAIN_PROJECT_ID_TESTNET"), PROJECT);
+        assert_eq!(value("CHAIN_PROJECT_ID_TESTNET"), PROJECT_SEPOLIA);
+        assert_eq!(value("CHAIN_PROJECT_ID_DEVNET"), "botstadia");
+        assert_eq!(value("CHAIN_PROJECT_ID_PROD"), PROJECT_PROD);
+        assert_eq!(value("CHAIN_PROD_GROTH16_VERIFIER"), MAINNET_VERIFIER);
+        assert_eq!(value("CHAIN_ID_PROD"), BASE_MAINNET.chain_id.to_string());
         assert_eq!(value("URL_CDN"), CDN);
     }
 

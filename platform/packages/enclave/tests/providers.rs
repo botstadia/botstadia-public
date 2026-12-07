@@ -90,6 +90,14 @@ fn fake(mode: Mode, behind: u64) -> (String, Arc<AtomicUsize>) {
                 "eth_chainId" => serde_json::json!(format!("{CHAIN:#x}")),
                 "eth_getTransactionCount" => serde_json::json!("0x7"),
                 "eth_getBalance" => serde_json::json!(if behind > 1_000 { "0x0" } else { "0x64" }),
+                // `predecessors()`: none (two empty lists).
+                "eth_call"
+                    if asked["params"][0]["data"]
+                        .as_str()
+                        .is_some_and(|d| d.starts_with("0x5f6b8d05")) =>
+                {
+                    serde_json::json!(format!("0x{:064x}{:064x}{:064x}{:064x}", 0x40, 0x60, 0, 0))
+                }
                 "eth_call" => serde_json::json!(format!("0x{:064x}", 1)),
                 "eth_getBlockByNumber" => serde_json::json!({
                     "number": format!("{:#x}", FINAL - behind),

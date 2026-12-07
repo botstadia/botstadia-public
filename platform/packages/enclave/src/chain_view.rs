@@ -291,6 +291,9 @@ pub struct TwoProviders {
     /// The highest finalized block this view has seen: finality never goes
     /// back, so a provider a step behind never looks like a rollback.
     finalized: std::sync::atomic::AtomicU64,
+    /// The results contract's predecessors and cut-offs, once read: its
+    /// constructor fixed them for good.
+    predecessors: std::sync::OnceLock<Vec<(Address, u64)>>,
 }
 
 impl TwoProviders {
@@ -300,7 +303,52 @@ impl TwoProviders {
             providers,
             results,
             finalized: Default::default(),
+            predecessors: Default::default(),
         }
+    }
+
+    /// Each predecessor results contract with its cut-off block
+    /// (TRUST.md#redeploying-a-results-contract): final ratings and
+    /// seed-bot namings on it up to its cut-off count as if on this one.
+    pub async fn predecessors(&self) -> anyhow::Result<Vec<(Address, u64)>> {
+        if let Some(p) = self.predecessors.get() {
+            return Ok(p.clone());
+        }
+        let r = self.agreed(&Results::predecessorsCall {}).await?;
+        anyhow::ensure!(r._0.len() == r._1.len(), "a cut-off per predecessor");
+        let list: Vec<(Address, u64)> =
+            r._0.iter()
+                .zip(r._1.iter())
+                .map(|(a, c)| (*a, u64::try_from(*c).unwrap_or(u64::MAX)))
+                .collect();
+        let _ = self.predecessors.set(list.clone());
+        Ok(list)
+    }
+
+    /// Whether any predecessor rated or named `digest` by its cut-off.
+    async fn rated_or_seed_before(&self, digest: B256) -> anyhow::Result<bool> {
+        for (p, cutoff) in self.predecessors().await? {
+            if self
+                .agreed_on(p, &Results::ratingsCall(digest), cutoff)
+                .await?
+                .set
+                || self
+                    .agreed_on(p, &Results::seedBotsCall(digest), cutoff)
+                    .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A getter on another contract (a predecessor), agreed at `block`.
+    async fn agreed_on<C>(&self, to: Address, call: &C, block: u64) -> anyhow::Result<C::Return>
+    where
+        C: alloy_sol_types::SolCall,
+    {
+        let raw = self.agreed_raw_on(to, &call.abi_encode(), block).await?;
+        Ok(C::abi_decode_returns(&raw)?)
     }
 
     pub async fn connect(urls: &[String], chain_id: u64, results: Address) -> anyhow::Result<Self> {
@@ -447,7 +495,16 @@ impl TwoProviders {
     /// The raw answer two providers agree on at `block`, kept: an answer
     /// at a block number never changes.
     async fn agreed_raw(&self, data: &[u8], block: u64) -> anyhow::Result<Bytes> {
-        let kept = format!("{}|{}|{block}", self.key, hex::encode(data));
+        self.agreed_raw_on(self.results, data, block).await
+    }
+
+    /// [`Self::agreed_raw`] on contract `to`.
+    async fn agreed_raw_on(&self, to: Address, data: &[u8], block: u64) -> anyhow::Result<Bytes> {
+        let kept = if to == self.results {
+            format!("{}|{}|{block}", self.key, hex::encode(data))
+        } else {
+            format!("{}|{to:#x}|{}|{block}", self.key, hex::encode(data))
+        };
         let keeps = distinct(&self.providers);
         if keeps
             && let Some(a) = answers()
@@ -460,7 +517,7 @@ impl TwoProviders {
         let mut answers = Vec::with_capacity(2);
         let mut last_error = None;
         for p in in_turn(&self.providers) {
-            match p.call(self.results, data, BlockTag::Number(block)).await {
+            match p.call(to, data, BlockTag::Number(block)).await {
                 Ok(v) => answers.push(v),
                 Err(e) => last_error = Some(e),
             }
@@ -470,7 +527,7 @@ impl TwoProviders {
         }
         if self.providers.len() == 1 && answers.len() == 1 {
             let again = self.providers[0]
-                .call(self.results, data, BlockTag::Number(block))
+                .call(to, data, BlockTag::Number(block))
                 .await?;
             answers.push(again);
         }
@@ -601,14 +658,32 @@ impl ChainView for TwoProviders {
         Ok((p.root, p.time))
     }
 
+    /// Rated or named here, or on a predecessor by its cut-off: a bot rated
+    /// up to a cut-off counts as rated and can't warm up again
+    /// (TRUST.md#redeploying-a-results-contract).
     async fn rated_or_seed(&self, digest: B256) -> anyhow::Result<bool> {
-        Ok(self.agreed(&Results::ratingsCall(digest)).await?.set || self.seed_bot(digest).await?)
+        Ok(self.agreed(&Results::ratingsCall(digest)).await?.set
+            || self.agreed(&Results::seedBotsCall(digest)).await?
+            || self.rated_or_seed_before(digest).await?)
     }
 
     async fn seed_bot(&self, digest: B256) -> anyhow::Result<bool> {
-        self.agreed(&Results::seedBotsCall(digest)).await
+        if self.agreed(&Results::seedBotsCall(digest)).await? {
+            return Ok(true);
+        }
+        for (p, cutoff) in self.predecessors().await? {
+            if self
+                .agreed_on(p, &Results::seedBotsCall(digest), cutoff)
+                .await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
+    /// Every cut-off is before this contract's first post, so a
+    /// predecessor's rating counts at any post.
     async fn rated_or_seed_by_post(&self, digest: B256, post: u64) -> anyhow::Result<bool> {
         let block = self.post_block(post).await?;
         Ok(self
@@ -617,7 +692,8 @@ impl ChainView for TwoProviders {
             .set
             || self
                 .agreed_at(&Results::seedBotsCall(digest), block)
-                .await?)
+                .await?
+            || self.rated_or_seed_before(digest).await?)
     }
 
     async fn head_times(&self) -> anyhow::Result<(u64, u64)> {
@@ -642,12 +718,23 @@ impl ChainView for TwoProviders {
         self.finalized_block().await
     }
 
+    /// The contract's own count and each predecessor's at its cut-off, read
+    /// at that past block (TRUST.md#what-the-enclave-checks-itself).
     async fn ladder_count(&self, ladder: B256) -> anyhow::Result<u64> {
-        Ok(self
+        let mut count: u64 = self
             .agreed(&Results::ladderCountCall(ladder))
             .await?
             .try_into()
-            .unwrap_or(u64::MAX))
+            .unwrap_or(u64::MAX);
+        for (p, cutoff) in self.predecessors().await? {
+            let theirs: u64 = self
+                .agreed_on(p, &Results::ladderCountCall(ladder), cutoff)
+                .await?
+                .try_into()
+                .unwrap_or(u64::MAX);
+            count = count.saturating_add(theirs);
+        }
+        Ok(count)
     }
 
     async fn result(&self, session: B256) -> anyhow::Result<Option<OnChainResult>> {
