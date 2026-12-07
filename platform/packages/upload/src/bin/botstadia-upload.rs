@@ -1,6 +1,6 @@
 //! `botstadia-upload`: BotStadia's standalone upload tool, built entirely
-//! from public source (TRUST.md#bundle-encryption). It uploads, rekeys and
-//! signs exactly as the CLI does, sharing its config folder, so a builder who
+//! from public source (TRUST.md#bundle-encryption). It uploads, rekeys,
+//! retires and signs exactly as the CLI does, sharing its config folder, so a builder who
 //! would rather check than trust can use it in the CLI's place.
 
 use botstadia_upload::client::{self, commands};
@@ -39,7 +39,9 @@ enum Command {
     Rekey,
     /// Sign with your oldest bot's key, so a first wallet binds at once.
     ConfirmWallet(commands::ConfirmWalletArgs),
-    /// Sign a bot's retirement request with your author key, or mark it code-exposed.
+    /// Retire a bot with your author key, or stop its retirement (--stop).
+    Retire(commands::RetireArgs),
+    /// Mark a bot code-exposed with your author key.
     Sign(commands::SignArgs),
 }
 
@@ -54,6 +56,7 @@ fn main() {
         Command::Status => commands::status(),
         Command::Rekey => commands::rekey(),
         Command::ConfirmWallet(args) => commands::confirm_wallet(args),
+        Command::Retire(args) => commands::retire(args),
         Command::Sign(args) => commands::sign(args),
     };
     if let Err(error) = result {

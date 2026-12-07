@@ -6,7 +6,8 @@
 //! - [`api`]: the api client
 //! - [`bundle`]: a bundle ZIP's manifest, read without a session host
 //! - [`commands`]: `login`, `key`, `upload`, `status`, `rekey`,
-//!   `confirm-wallet` and `sign`, with their arguments
+//!   `confirm-wallet`, `retire` and `sign`, with their arguments
+//! - [`when`]: instants in the builder's own time zone
 //!
 //! Both programs keep everything in one config folder in one format, so a
 //! builder can switch between them with the same api key and author key.
@@ -15,6 +16,7 @@ pub mod api;
 pub mod bundle;
 pub mod commands;
 pub mod config;
+pub mod when;
 
 use std::sync::OnceLock;
 
