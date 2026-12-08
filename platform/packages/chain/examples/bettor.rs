@@ -71,7 +71,12 @@ impl Env {
         let chain_id = self.rpc.chain_id().await?;
         let from = self.key.address();
         let nonce = self.rpc.nonce(from, BlockTag::Latest).await?;
-        let gas = self.rpc.estimate_gas(from, to, &data).await?;
+        // A refused call names what it sent, to trace with `cast call --trace`.
+        let gas = self
+            .rpc
+            .estimate_gas(from, to, &data)
+            .await
+            .with_context(|| format!("estimating from {from} to {to}: 0x{}", hex::encode(&data)))?;
         let price = self.rpc.gas_price().await?.max(1);
         let signed = tx::sign(
             &self.key,

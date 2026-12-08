@@ -98,6 +98,31 @@ pub const WINDOW_MS: u64 = WAITS.window_ms;
 /// to-the-chain).
 pub const POST_LOOKBACK_S: u64 = 7 * 24 * 60 * 60;
 
+/// The results contract's minting window, every target's: approval of an
+/// instruction's first key accepts only a token issued within it of its
+/// block's time. A minter whose token ages past it takes a fresh token and
+/// proves again, keeping its key (TRUST.md#minting-a-bundlekey).
+pub const MINTING_WINDOW_S: u64 = 4 * 60 * 60;
+
+/// The oldest Confidential Space OS image this image serves on: Google's
+/// `swversion` (such as "25090100"), compared as a number
+/// (TRUST.md#a-runtime-vulnerability-that-could-let-a-bot-escape-its-seat,
+/// "The OS minimum"). An enclave whose own token is below it refuses to
+/// serve, and a holder refuses to hand the BundleKey to a requester below
+/// it. Zero pins none, as no image has yet: a patched image, for a kernel
+/// bug Google's OS image fixes, sets it to that OS image's version.
+pub const OS_MINIMUM: u64 = 0;
+
+/// Whether a token's `swversion` meets `minimum`: some version it states,
+/// read as a number, is at least it. Zero is met by any token, even one
+/// stating none.
+pub fn os_meets(swversion: &[String], minimum: u64) -> bool {
+    minimum == 0
+        || swversion
+            .iter()
+            .any(|v| v.trim().parse::<u64>().is_ok_and(|v| v >= minimum))
+}
+
 /// Whether this is the devnet's build: its shortened waits and the `safe`
 /// head.
 pub const DEVNET: bool = matches!(TARGET, Target::Devnet);
@@ -458,11 +483,92 @@ mod constant_tests {
         );
     }
 
+    /// The OS minimum compares Google's `swversion` as a number, and an
+    /// image pinning none serves on any OS.
+    #[test]
+    fn the_os_minimum_compares_versions_as_numbers() {
+        let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(os_meets(&v(&["25090100"]), 25_090_100));
+        assert!(os_meets(&v(&["25100200"]), 25_090_100));
+        assert!(!os_meets(&v(&["25080100"]), 25_090_100));
+        // Numerically, not as text: "9" is below "25090100".
+        assert!(!os_meets(&v(&["9"]), 25_090_100));
+        // None stated, or none readable, never meets a pinned minimum.
+        assert!(!os_meets(&[], 25_090_100));
+        assert!(!os_meets(&v(&["latest"]), 25_090_100));
+        // Zero pins none.
+        assert!(os_meets(&[], 0));
+        assert!(os_meets(&v(&["latest"]), 0));
+    }
+
     #[test]
     fn an_image_serves_only_its_own_chains() {
         assert_eq!(chain(84532).is_ok(), TARGET != Target::Prod);
         assert!(chain(8453).is_err());
         assert!(chain(31337).is_err());
+    }
+}
+
+#[cfg(test)]
+mod contract_waits {
+    /// Seconds a `function NAME() ... returns (uint64) { return N unit; }`
+    /// in a contract's source gives.
+    fn seconds(source: &str, name: &str) -> u64 {
+        let at = source
+            .find(&format!("function {name}()"))
+            .unwrap_or_else(|| panic!("{name} not in the source"));
+        let body = &source[at..];
+        let ret = &body[body.find("return ").expect("a return") + 7..];
+        let ret = &ret[..ret.find(';').expect("a semicolon")];
+        let mut words = ret.split_whitespace();
+        let n: u64 = words.next().unwrap().parse().unwrap();
+        let unit = match words.next() {
+            Some("seconds") | None => 1,
+            Some("minutes") => 60,
+            Some("hours") => 3_600,
+            Some("days") => 86_400,
+            Some(u) => panic!("unknown unit {u}"),
+        };
+        n * unit
+    }
+
+    /// Seconds a `uint64 public constant NAME = N unit;` gives.
+    fn constant(source: &str, name: &str) -> u64 {
+        let at = source
+            .find(&format!("constant {name} = "))
+            .unwrap_or_else(|| panic!("{name} not in the source"));
+        let body = &source[at + name.len() + 12..];
+        let body = &body[..body.find(';').expect("a semicolon")];
+        seconds(&format!("function X() {{ return {body};"), "X")
+    }
+
+    /// A minter re-proves when its token ages past the contract's window: a
+    /// drift would re-prove too late, or keep sending a token it refuses.
+    #[test]
+    fn the_image_takes_the_contracts_minting_window() {
+        let prod = include_str!("../../../contracts/src/Results.sol");
+        assert_eq!(constant(prod, "MINTING_WINDOW"), super::MINTING_WINDOW_S);
+        let devnet = include_str!("../../../contracts/src/devnet/DevnetResults.sol");
+        assert!(
+            !devnet.contains("MINTING_WINDOW"),
+            "the devnet's window is prod's"
+        );
+    }
+
+    /// The image's waits are the contracts' own: a drift would refuse results
+    /// as too young, or anchors and holds near the floor or the deadline.
+    #[test]
+    fn the_image_waits_as_the_contracts_do() {
+        let prod = include_str!("../../../contracts/src/Results.sol");
+        let devnet = include_str!("../../../contracts/src/devnet/DevnetResults.sol");
+        for (source, w) in [(prod, super::PROD_WAITS), (devnet, super::DEVNET_WAITS)] {
+            assert_eq!(seconds(source, "RESULT_MIN_AGE"), w.result_min_age_s);
+            assert_eq!(seconds(source, "RESULT_DEADLINE"), w.result_deadline_s);
+            assert_eq!(
+                seconds(source, "CLOSE_MIN_AFTER_POST"),
+                w.close_min_after_post_s
+            );
+        }
     }
 }
 

@@ -59,6 +59,75 @@ fn log(line: &str) {
     eprintln!("runner: {line}");
 }
 
+/// Ctrl-C or SIGTERM.
+async fn stopped() {
+    let term = async {
+        #[cfg(unix)]
+        if let Ok(mut t) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            t.recv().await;
+            return;
+        }
+        std::future::pending::<()>().await
+    };
+    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term => {} }
+}
+
+/// Never run: a machine below its image's OS minimum takes no work.
+struct NoWork;
+
+impl botstadia_enclave::runner::Executor for NoWork {
+    fn run(
+        &self,
+        offer: &botstadia_shared::platform::JobOffer,
+    ) -> botstadia_enclave::runner::Outcome {
+        botstadia_enclave::runner::Outcome {
+            outcome: if offer.kind == "session" {
+                "release"
+            } else {
+                "fault"
+            }
+            .into(),
+            result: serde_json::json!({"why": "below the image's OS minimum"}),
+        }
+    }
+}
+
+/// A machine whose own token's OS is below its image's minimum serves
+/// nothing (TRUST.md#a-runtime-vulnerability-that-could-let-a-bot-escape-
+/// its-seat, "The OS minimum"): no BundleKey, no approval, no claims, so no
+/// anchors and no results. A boot's OS never changes, so it never will. It
+/// heartbeats saying so, for the fleet view, until it's stopped, then
+/// deregisters.
+async fn refuse_to_serve<T: botstadia_enclave::client::Transport>(
+    machine: botstadia_enclave::client::Machine<T>,
+    window_ms: u64,
+    swversion: &[String],
+) -> anyhow::Result<()> {
+    let mut runner = Runner::new(Arc::new(machine), NoWork, window_ms, 1, &[]);
+    runner.refuse_below_os_minimum();
+    runner
+        .status
+        .insert("swversion".into(), serde_json::json!(swversion));
+    let mut stop = Box::pin(stopped());
+    loop {
+        if let Err(e) = runner.step(now_ms()).await {
+            log(&format!("step failed: {e:#}"));
+        }
+        if runner.is_gone() {
+            log("deregistered");
+            return Ok(());
+        }
+        tokio::select! {
+            _ = &mut stop => {
+                log("draining");
+                runner.drain_idle(true);
+            }
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     // A worker (a seat's or an arena's process) runs no async runtime: its
     // syscall filter allows no threads it didn't start itself.
@@ -140,7 +209,7 @@ async fn run() -> anyhow::Result<()> {
     let now_s = head_time(&clients(&s.rpc_urls)).await.unwrap_or(0);
     let attester = attester();
     let mut tries = 0;
-    let (mut machine, holders) = loop {
+    let (mut machine, holders, swversion) = loop {
         match boot::register(ApiHttp::new(s.api_url.clone()), &attester, &ctx, now_s).await {
             Ok(registered) => break registered,
             Err(e) => {
@@ -172,6 +241,13 @@ async fn run() -> anyhow::Result<()> {
         }));
     }
     log(&format!("registered {}", machine.address()));
+    let minimum = botstadia_enclave::constants::OS_MINIMUM;
+    if !botstadia_enclave::constants::os_meets(&swversion, minimum) {
+        log(&format!(
+            "refusing to serve: this OS {swversion:?} is below the image's minimum {minimum}"
+        ));
+        return refuse_to_serve(machine, s.window_ms, &swversion).await;
+    }
     // An image's providers' keys come from the api, never its launch, whose
     // environment its public token states. The hosts stay the image's own.
     if let Some(chain) = s.keyed_chain {
@@ -312,6 +388,9 @@ async fn run() -> anyhow::Result<()> {
     runner
         .status
         .insert("submit_key".into(), machine.address().into());
+    runner
+        .status
+        .insert("swversion".into(), serde_json::json!(swversion));
     if let Some((ticks, fuel)) = measured {
         runner.status.insert(
             "calibration".into(),
@@ -335,19 +414,7 @@ async fn run() -> anyhow::Result<()> {
     let mut draining = false;
     let (mut served, mut reconnected) = (0u64, now_ms());
     let mut flushed = 0u64;
-    let mut stop = Box::pin(async {
-        let term = async {
-            #[cfg(unix)]
-            if let Ok(mut t) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                t.recv().await;
-                return;
-            }
-            std::future::pending::<()>().await
-        };
-        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term => {} }
-    });
+    let mut stop = Box::pin(stopped());
     loop {
         let now = now_ms();
         if on_gcp && now >= checked_maintenance + 30_000 {
