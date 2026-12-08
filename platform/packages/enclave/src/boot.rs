@@ -31,13 +31,16 @@ pub struct Pace<F> {
     pub polls: usize,
 }
 
-/// Register a fresh key on its token.
+/// Register a fresh key on its token. Returns the client, the api's hint of
+/// the holders, and the OS versions (`swversion`) the token states, for the
+/// image's OS minimum: a boot's OS never changes, so its first token says it
+/// for the whole boot.
 pub async fn register<T: Transport>(
     transport: T,
     attester: &impl Attester,
     ctx: &Context,
     now_s: u64,
-) -> anyhow::Result<(Machine<T>, Vec<Holder>)> {
+) -> anyhow::Result<(Machine<T>, Vec<Holder>, Vec<String>)> {
     let key = crate::client::fresh_key()?;
     let binding = Binding {
         submit_key: key.address().0.0,
@@ -47,6 +50,7 @@ pub async fn register<T: Transport>(
         instruction: 0,
     };
     let token = attester.token(&[binding.nonce()], now_s)?;
+    let swversion = crate::attest::swversion(&token)?;
     let (m, registered) = Machine::register(
         transport,
         key,
@@ -55,7 +59,7 @@ pub async fn register<T: Transport>(
         &format!("{:#x}", ctx.results),
     )
     .await?;
-    Ok((m, registered.holders))
+    Ok((m, registered.holders, swversion))
 }
 
 /// Mint or fetch the BundleKey, retrying while there's nothing to do.
@@ -130,6 +134,15 @@ async fn report<T: Transport, Fut: std::future::Future<Output = ()>>(
 }
 
 /// Prove and approve the key; returns once it's active on-chain.
+///
+/// A minter, whose key would be its instruction's first, must land its
+/// approval inside the minting window of its token's issue time. When the
+/// finalized head nears the window's end before the key is active, the
+/// minter takes a fresh token and proves again, keeping its key, however often: a slow or
+/// stopped prover delays a mint and never loses one. It gives up only when it
+/// can never be approved (its image retired or revoked) or another key filled
+/// the instruction (TRUST.md#minting-a-bundlekey). Any other key waits its
+/// polls, as before: it holds a copy of a key another machine holds.
 #[allow(clippy::too_many_arguments)]
 pub async fn approve<T: Transport, Fut: std::future::Future<Output = ()>>(
     machine: &Machine<T>,
@@ -149,6 +162,65 @@ pub async fn approve<T: Transport, Fut: std::future::Future<Output = ()>>(
         results: ctx.results.0.0,
         instruction: key.instruction,
     };
+    let mut now_s = now_s;
+    loop {
+        let minting = minting(view, key, pace).await?;
+        let token = take_token(machine, attester, &binding, now_s, pace).await?;
+        let (issued, image) = crate::attest::issued_and_image(&token)?;
+        // Near the window's end, by the finalized head (the chain's own view,
+        // even across a sequencer halt), a minter takes a fresh token: before
+        // the keeper, which releases a minter only past it, could take it for
+        // dead.
+        let aged = async || {
+            minting
+                && matches!(view.head_times().await,
+                    Ok((_, finalized)) if finalized + REFRESH_BEFORE_S > issued + crate::constants::MINTING_WINDOW_S)
+        };
+        match prove_and_send(machine, view, submitter, address, key, pace, minting, &aged).await? {
+            Sent::Active => return Ok(()),
+            Sent::Aged => {}
+        }
+        // A fresh token, unless none could ever be approved.
+        anyhow::ensure!(
+            matches!(view.image_usable(image).await, Ok(true) | Err(_)),
+            "its image is retired or revoked: the key can never be approved"
+        );
+        now_s = match view.head_times().await {
+            Ok((latest, _)) => latest.max(now_s),
+            Err(_) => now_s,
+        };
+    }
+}
+
+/// Whether the key would be its instruction's first: none filled yet. A key
+/// another one filled stops the minter (it fetches on its next boot).
+async fn minting<Fut: std::future::Future<Output = ()>>(
+    view: &impl ChainView,
+    key: &BundleKey,
+    pace: &Pace<impl Fn() -> Fut + Copy>,
+) -> anyhow::Result<bool> {
+    let mut tries = 0;
+    let held = loop {
+        match view.held_key(key.instruction).await {
+            Ok(held) => break held,
+            Err(e) => {
+                tries += 1;
+                anyhow::ensure!(tries < pace.polls, "the instruction's key: {e:#}");
+                (pace.pause)().await;
+            }
+        }
+    };
+    Ok(held.is_zero())
+}
+
+/// A fresh token binding the key, published for the prover.
+async fn take_token<T: Transport, Fut: std::future::Future<Output = ()>>(
+    machine: &Machine<T>,
+    attester: &impl Attester,
+    binding: &Binding,
+    now_s: u64,
+    pace: &Pace<impl Fn() -> Fut + Copy>,
+) -> anyhow::Result<String> {
     let mut tries = 0;
     let token = loop {
         match attester.token(&[binding.nonce()], now_s) {
@@ -174,8 +246,61 @@ pub async fn approve<T: Transport, Fut: std::future::Future<Output = ()>>(
         );
         (pace.pause)().await;
     }
+    Ok(token)
+}
+
+/// How one token's proof ended.
+enum Sent {
+    Active,
+    /// A minter's token aged past the minting window first.
+    Aged,
+}
+
+/// How long before its token's window ends a minter takes a fresh one: well
+/// over its look's interval and the finality lag, so its fresh token reaches
+/// the api before the keeper would release it.
+const REFRESH_BEFORE_S: u64 = 30 * 60;
+
+/// Polls between a minter's looks at the chain: its window and its
+/// instruction.
+const MINTER_LOOK_POLLS: usize = 60;
+
+/// Wait for the token's proof and the float, then send the approval until
+/// the key is active. A minter waits for as long as its token is inside the
+/// window; any other key, its polls.
+#[allow(clippy::too_many_arguments)]
+async fn prove_and_send<T: Transport, Fut: std::future::Future<Output = ()>>(
+    machine: &Machine<T>,
+    view: &impl ChainView,
+    submitter: &impl Submitter,
+    address: botstadia_chain::Address,
+    key: &BundleKey,
+    pace: &Pace<impl Fn() -> Fut + Copy>,
+    minting: bool,
+    aged: &impl AsyncFn() -> bool,
+) -> anyhow::Result<Sent> {
+    // A look every so often: whether a minter's token aged out, or another
+    // key filled its instruction.
+    let look = async |i: usize| -> anyhow::Result<Option<Sent>> {
+        if !minting {
+            anyhow::ensure!(i < pace.polls, "gave up after {} polls", pace.polls);
+            return Ok(None);
+        }
+        if !i.is_multiple_of(MINTER_LOOK_POLLS) {
+            return Ok(None);
+        }
+        if let Ok(held) = view.held_key(key.instruction).await {
+            anyhow::ensure!(
+                held.is_zero() || held.0 == key.public,
+                "another key filled instruction {}",
+                key.instruction
+            );
+        }
+        Ok(aged().await.then_some(Sent::Aged))
+    };
     let mut proof = None;
-    for _ in 0..pace.polls {
+    let mut i = 0;
+    while proof.is_none() {
         if let Ok(BootProof {
             journal: Some(j),
             seal: Some(s),
@@ -188,34 +313,53 @@ pub async fn approve<T: Transport, Fut: std::future::Future<Output = ()>>(
             ));
             break;
         }
+        if let Some(end) = look(i)
+            .await
+            .map_err(|e| anyhow::anyhow!("the prover never published a proof: {e:#}"))?
+        {
+            return Ok(end);
+        }
+        i += 1;
         (pace.pause)().await;
     }
-    let (journal, seal) =
-        proof.ok_or_else(|| anyhow::anyhow!("the prover never published a proof"))?;
+    let (journal, seal) = proof.expect("a proof");
     // Seen once is arrived: asking again could meet a backend a block behind.
-    let mut funded = false;
-    for _ in 0..pace.polls {
+    let mut i = 0;
+    loop {
         if matches!(view.balance(address).await, Ok(float) if !float.is_zero()) {
-            funded = true;
             break;
         }
+        if let Some(end) = look(i)
+            .await
+            .map_err(|e| anyhow::anyhow!("the float never arrived: {e:#}"))?
+        {
+            return Ok(end);
+        }
+        i += 1;
         (pace.pause)().await;
     }
-    anyhow::ensure!(funded, "the float never arrived");
     // The chain says whether it landed, never the send's answer: sent again
     // until the key is active, and a send that had landed only fails to
     // estimate ("key known").
     let mut last = None;
-    for i in 0..pace.polls {
+    let mut i = 0;
+    loop {
         if i % APPROVE_AGAIN_POLLS == 0
             && let Err(e) = submitter.approve_key(&journal, &seal).await
         {
             last = Some(e);
         }
         if matches!(view.key_active(address).await, Ok(true)) {
-            return Ok(());
+            return Ok(Sent::Active);
         }
+        if let Some(end) = look(i).await.map_err(|e| {
+            anyhow::anyhow!(
+                "the key isn't active on-chain after its approval (last send: {last:?}): {e:#}"
+            )
+        })? {
+            return Ok(end);
+        }
+        i += 1;
         (pace.pause)().await;
     }
-    anyhow::bail!("the key isn't active on-chain after its approval (last send: {last:?})")
 }

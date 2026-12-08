@@ -7,6 +7,55 @@ pub trait Attester {
     fn token(&self, nonces: &[String], now_s: u64) -> anyhow::Result<String>;
 }
 
+/// The OS versions (Google's `swversion`) a machine's own token states, for
+/// the image's OS minimum ([`crate::constants::OS_MINIMUM`]). The token is
+/// its own, from its own launcher, so it's read, not verified: the claim as
+/// `botstadia_attestation_core::verify_token` reads it, a string or a list,
+/// and none if absent.
+pub fn swversion(token: &str) -> anyhow::Result<Vec<String>> {
+    let claims = claims(token)?;
+    match &claims["swversion"] {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(one) => Ok(vec![one.clone()]),
+        serde_json::Value::Array(many) => many
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(String::from)
+                    .ok_or_else(|| anyhow::anyhow!("a swversion that isn't a string"))
+            })
+            .collect(),
+        _ => anyhow::bail!("a swversion that isn't a string or a list"),
+    }
+}
+
+/// A machine's own token's claims, read, not verified (as [`swversion`]).
+fn claims(token: &str) -> anyhow::Result<serde_json::Value> {
+    use base64::Engine as _;
+    let payload = token
+        .split('.')
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("a token isn't a JWT"))?;
+    Ok(serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('='))?,
+    )?)
+}
+
+/// A machine's own token's issue time (`iat`) and image digest: what a
+/// minter needs to tell a token aged past the minting window, and an image
+/// that can never be approved (TRUST.md#minting-a-bundlekey).
+pub fn issued_and_image(token: &str) -> anyhow::Result<(u64, botstadia_chain::B256)> {
+    let claims = claims(token)?;
+    let iat = claims["iat"]
+        .as_u64()
+        .ok_or_else(|| anyhow::anyhow!("a token with no issue time"))?;
+    let digest = claims["submods"]["container"]["image_digest"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("a token with no image digest"))?;
+    let digest = digest.strip_prefix("sha256:").unwrap_or(digest);
+    Ok((iat, digest.parse()?))
+}
+
 /// The local target's attester (feature `mock`).
 #[cfg(feature = "mock")]
 pub struct MockAttester;
@@ -218,6 +267,27 @@ mod tests {
         assert_eq!(body["audience"], botstadia_attestation_core::AUDIENCE);
         assert_eq!(body["token_type"], "PKI");
         assert_eq!(body["nonces"], serde_json::json!([nonce()]));
+    }
+
+    #[test]
+    fn reads_its_own_token_s_os_version() {
+        use base64::Engine as _;
+        let token = |claims: serde_json::Value| {
+            let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            format!("e30.{}.c2ln", b64.encode(claims.to_string()))
+        };
+        let v = |s: &str| vec![s.to_string()];
+        assert_eq!(
+            swversion(&token(serde_json::json!({"swversion": ["25090100"]}))).unwrap(),
+            v("25090100")
+        );
+        assert_eq!(
+            swversion(&token(serde_json::json!({"swversion": "25090100"}))).unwrap(),
+            v("25090100")
+        );
+        assert!(swversion(&token(serde_json::json!({}))).unwrap().is_empty());
+        assert!(swversion(&token(serde_json::json!({"swversion": [25090100]}))).is_err());
+        assert!(swversion("not a token").is_err());
     }
 
     #[test]

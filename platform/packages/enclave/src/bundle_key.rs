@@ -13,7 +13,8 @@
 //!    and image usable on-chain, the nonce, the sender, and that the binding
 //!    is its own chain binding. Then R → H `request`: R's binding, naming a
 //!    fresh X25519 key it receives on, and a token over `c_h`.
-//! 4. H checks R's the same way, seals the BundleKey to the key R's token
+//! 4. H checks R's the same way, and that R's OS is at least H's own image's
+//!    minimum (`crate::constants::OS_MINIMUM`), seals the BundleKey to the key R's token
 //!    attests under the handover label, and signs the reply with its
 //!    SubmitKey: `reply`.
 //! 5. R checks the signature is H's attested key, opens the BundleKey, and
@@ -21,7 +22,7 @@
 
 use std::collections::HashMap;
 
-use botstadia_attestation_core::{Binding, verify_token};
+use botstadia_attestation_core::{Binding, Token, verify_token};
 use botstadia_chain::sign::recover;
 use botstadia_chain::{Address, B256};
 use botstadia_shared::api::Empty;
@@ -130,7 +131,8 @@ async fn until_valid<F: std::future::Future<Output = ()>>(
 }
 
 /// Check a peer's token and binding (step 3 and 4): everything from the
-/// token and the chain, nothing on the api's say-so.
+/// token and the chain, nothing on the api's say-so. Returns what the token
+/// says, for the holder's checks of a requester alone.
 pub async fn check_peer(
     view: &impl ChainView,
     ctx: &Context,
@@ -139,7 +141,7 @@ pub async fn check_peer(
     binding: &Binding,
     challenge: &[u8; 32],
     now_s: u64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Token> {
     let t = verify_token(token, &[], now_s)
         .map_err(|e| anyhow::anyhow!("the peer's token doesn't verify: {e:?}"))?;
     anyhow::ensure!(
@@ -162,6 +164,23 @@ pub async fn check_peer(
     anyhow::ensure!(
         view.image_usable(B256::from(t.image_digest)).await?,
         "the peer's image isn't usable on-chain"
+    );
+    Ok(t)
+}
+
+/// A requester's OS must be supported (`STABLE`: at handover only the
+/// requester must be, TRUST.md#the-tee-and-the-zk-proof) and at least the
+/// holder's own image's minimum (TRUST.md#bootstrap-and-handover; "The OS
+/// minimum").
+pub fn check_requester_os(t: &Token, minimum: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        t.stable,
+        "the requester's OS image isn't STABLE (out of support)"
+    );
+    anyhow::ensure!(
+        crate::constants::os_meets(&t.swversion, minimum),
+        "the requester's OS {:?} is below this image's minimum {minimum}",
+        t.swversion
     );
     Ok(())
 }
@@ -381,10 +400,27 @@ pub async fn fetch<T: Transport, F: std::future::Future<Output = ()>>(
     anyhow::bail!("the holder didn't answer")
 }
 
-/// A holder's side: challenges it has issued, by requester.
-#[derive(Default)]
+/// A holder's side: challenges it has issued, by requester, and the OS
+/// minimum it holds requesters to: its own image's
+/// ([`crate::constants::OS_MINIMUM`]) unless a test sets another.
 pub struct Holding {
     challenges: HashMap<String, [u8; 32]>,
+    os_minimum: u64,
+}
+
+impl Default for Holding {
+    fn default() -> Self {
+        Self::with_os_minimum(crate::constants::OS_MINIMUM)
+    }
+}
+
+impl Holding {
+    pub fn with_os_minimum(os_minimum: u64) -> Self {
+        Self {
+            challenges: HashMap::new(),
+            os_minimum,
+        }
+    }
 }
 
 /// Answer every handover message waiting (the holder's side). Returns how
@@ -428,7 +464,8 @@ pub async fn serve<T: Transport>(
                 "request" => {
                     let c_h = state.challenges.remove(&from).ok_or_else(|| anyhow::anyhow!("no challenge of ours outstanding"))?;
                     let theirs = binding_from(&body["binding"])?;
-                    check_peer(view, ctx, &m.from, body["token"].as_str().unwrap_or(""), &theirs, &c_h, now_s).await?;
+                    let t = check_peer(view, ctx, &m.from, body["token"].as_str().unwrap_or(""), &theirs, &c_h, now_s).await?;
+                    check_requester_os(&t, state.os_minimum)?;
                     anyhow::ensure!(theirs.instruction == key.instruction, "asked for another instruction's key");
                     // Sealed to the key the requester's token attests, bound
                     // to our attested SubmitKey.
@@ -454,4 +491,33 @@ pub async fn serve<T: Transport>(
         }
     }
     Ok(handed)
+}
+
+#[cfg(test)]
+mod requester_tests {
+    use super::*;
+
+    fn token(stable: bool, swversion: &str) -> Token {
+        Token {
+            image_digest: [0; 32],
+            project: "botstadia".into(),
+            issued_at: 0,
+            audiences: vec![],
+            nonces: vec![],
+            stable,
+            swversion: vec![swversion.into()],
+            root_hash: [0; 32],
+        }
+    }
+
+    /// At handover only the requester must be `STABLE`
+    /// (TRUST.md#the-tee-and-the-zk-proof), and at least the minimum.
+    #[test]
+    fn a_requester_out_of_support_or_below_the_minimum_is_refused() {
+        assert!(check_requester_os(&token(true, "25090100"), 0).is_ok());
+        let err = check_requester_os(&token(false, "25090100"), 0).unwrap_err();
+        assert!(err.to_string().contains("STABLE"), "{err}");
+        assert!(check_requester_os(&token(true, "25090100"), 25_090_101).is_err());
+        assert!(check_requester_os(&token(true, "25090100"), 25_090_100).is_ok());
+    }
 }

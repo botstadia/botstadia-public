@@ -13,6 +13,9 @@
 //! close. A job's report that fails is tried again at the next boundary, and
 //! every claim lists the jobs held, so a claim whose answer was lost is
 //! offered again.
+//!
+//! A machine whose OS is below its image's minimum never takes work: it
+//! heartbeats saying so, and drains like any other.
 
 use std::sync::mpsc;
 
@@ -79,6 +82,10 @@ pub struct Runner<T, E> {
     last_window: Option<u64>,
     held: Vec<Held>,
     draining: bool,
+    /// Its own token's OS is below the image's minimum: it serves nothing
+    /// (TRUST.md#a-runtime-vulnerability-that-could-let-a-bot-escape-its-seat,
+    /// "The OS minimum").
+    os_below_minimum: bool,
     gone: bool,
     /// Whether it may take work: its SubmitKey approved and funded
     /// (TRUST.md#submitkey-lifecycle).
@@ -105,6 +112,7 @@ impl<T: Transport, E: Executor> Runner<T, E> {
             last_window: None,
             held: Vec::new(),
             draining: false,
+            os_below_minimum: false,
             gone: false,
             ready: false,
             status: serde_json::Map::new(),
@@ -131,6 +139,12 @@ impl<T: Transport, E: Executor> Runner<T, E> {
         }
     }
 
+    /// Its own token's OS is below the image's minimum: never take work,
+    /// whatever [`ready`](Self::ready) says, and say so in every heartbeat.
+    pub fn refuse_below_os_minimum(&mut self) {
+        self.os_below_minimum = true;
+    }
+
     pub fn is_gone(&self) -> bool {
         self.gone
     }
@@ -145,6 +159,7 @@ impl<T: Transport, E: Executor> Runner<T, E> {
         body.insert("load".into(), json!(self.held.len()));
         body.insert("slots".into(), json!(self.slots));
         body.insert("draining".into(), json!(self.draining));
+        body.insert("os_below_minimum".into(), json!(self.os_below_minimum));
         body.insert("boundary".into(), json!(now - now % self.window_ms));
         Value::Object(body)
     }
@@ -239,7 +254,7 @@ impl<T: Transport, E: Executor> Runner<T, E> {
             .call::<FleetHeartbeat, _, _>(self.heartbeat_body(now))
             .await?;
 
-        if self.ready && !self.draining && self.held.len() < self.slots {
+        if self.ready && !self.draining && !self.os_below_minimum && self.held.len() < self.slots {
             let offer: Option<JobOffer> = self
                 .machine
                 .call::<FleetClaim, _, _>(ClaimAsk {
