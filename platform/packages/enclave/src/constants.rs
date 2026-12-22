@@ -127,18 +127,16 @@ pub fn os_meets(swversion: &[String], minimum: u64) -> bool {
 /// head.
 pub const DEVNET: bool = matches!(TARGET, Target::Devnet);
 
-/// Our GCP project id, as attestation tokens name it: the testnet's and the
-/// devnet's machines share `botstadia` (their chain bindings keep them
-/// apart); prod's run in a project of their own, `CHAIN_PROJECT_ID_PROD` in
-/// config.yml, which a test ties to [`PROJECT_PROD`].
+/// Our GCP project id, as attestation tokens name it: every target's
+/// machines share `botstadia`, and their chain bindings keep them apart. A
+/// test ties [`PROJECT_PROD`] to config.yml's `CHAIN_PROJECT_ID_PROD`.
 pub const PROJECT: &str = project(TARGET);
 
 /// The testnet's and the devnet's project (`CHAIN_PROJECT_ID_TESTNET`).
 pub const PROJECT_SEPOLIA: &str = "botstadia";
 
-/// Prod's project (`CHAIN_PROJECT_ID_PROD`): "UNSET" until it exists, and a
-/// prod image built before then serves no chain ([`chains`]).
-pub const PROJECT_PROD: &str = "UNSET";
+/// Prod's project (`CHAIN_PROJECT_ID_PROD`).
+pub const PROJECT_PROD: &str = "botstadia";
 
 /// A target's project.
 pub const fn project(target: Target) -> &'static str {
@@ -232,9 +230,9 @@ pub const BASE_SEPOLIA: ChainConstants = ChainConstants {
     guest_image_id: GUEST_IMAGE_ID,
 };
 
-/// Base mainnet's Groth16 verifier (`CHAIN_PROD_GROTH16_VERIFIER`): "UNSET"
-/// until prod's contracts are deployed. A test ties it to config.yml.
-pub const MAINNET_VERIFIER: &str = "UNSET";
+/// Base mainnet's Groth16 verifier (`CHAIN_PROD_GROTH16_VERIFIER`), deployed
+/// 2026-12-22. A test ties it to config.yml.
+pub const MAINNET_VERIFIER: &str = "0x4D4aB82CB93a76a0e4e6dE13aA8bDB9917cB242F";
 
 /// Base mainnet: prod. The same providers on their mainnet hosts, each held
 /// to the same budget (one key's tier covers every network it's enabled
@@ -460,7 +458,8 @@ mod constant_tests {
         assert_ne!(waits(Target::Devnet), PROD_WAITS);
         assert_eq!(chains(Target::Testnet), &[BASE_SEPOLIA]);
         assert_eq!(chains(Target::Devnet), &[BASE_SEPOLIA]);
-        assert!(chains(Target::Prod).is_empty());
+        // Prod's serves mainnet alone, once its verifier is set.
+        assert!(chains(Target::Prod).iter().all(|c| *c == BASE_MAINNET));
         // The image's Dockerfile builds each target with its own cfg alone:
         // the testnet's never carries the devnet's.
         let dockerfile = include_str!("../image/Dockerfile");
@@ -504,7 +503,10 @@ mod constant_tests {
     #[test]
     fn an_image_serves_only_its_own_chains() {
         assert_eq!(chain(84532).is_ok(), TARGET != Target::Prod);
-        assert!(chain(8453).is_err());
+        assert_eq!(
+            chain(8453).is_ok(),
+            TARGET == Target::Prod && !is_unset(MAINNET_VERIFIER)
+        );
         assert!(chain(31337).is_err());
     }
 }

@@ -57,6 +57,20 @@ pub const TESTNET: Target = Target {
     ],
 };
 
+/// Prod: Base mainnet, botstadia.com. What the tools reach when no other
+/// target or api is set. A test ties these to config.yml.
+pub const PROD: Target = Target {
+    name: "prod",
+    api_url: "https://api.botstadia.com",
+    chain_id: 8453,
+    results: "0xaF35C7CBE0FB71371333123D6C3B8814F5128971",
+    project: "botstadia",
+    rpc_urls: [
+        "https://mainnet.base.org",
+        "https://base-rpc.publicnode.com",
+    ],
+};
+
 /// What the CLI is pointed at. The default is prod; `login --testnet`
 /// points it at the public testnet, and local work sets
 /// `BOTSTADIA_TARGET=local` with the other `BOTSTADIA_*` values.
@@ -145,9 +159,19 @@ impl Settings {
     }
 
     pub fn api_url(&self) -> String {
-        self.api_url
-            .clone()
-            .unwrap_or_else(|| "https://api.botstadia.com".into())
+        self.api_url.clone().unwrap_or_else(|| PROD.api_url.into())
+    }
+
+    /// Prod's built-in values, while nothing points the tools elsewhere
+    /// (naming prod itself doesn't): another target or api brings its chain
+    /// values with it, and never borrows prod's.
+    pub fn built_in(&self) -> Option<&'static Target> {
+        let prods = self.target.as_deref().is_none_or(|t| t == PROD.name)
+            && self
+                .api_url
+                .as_deref()
+                .is_none_or(|u| u.trim_end_matches('/') == PROD.api_url);
+        prods.then_some(&PROD)
     }
 
     pub fn api_key(&self) -> Result<String> {
@@ -351,6 +375,41 @@ mod tests {
         assert_eq!(value("CHAIN_PROJECT_ID_TESTNET"), TESTNET.project);
         assert_eq!(value("URL_RPC_TESTNET"), TESTNET.rpc_urls[0]);
         assert_eq!(value("WALLET_PUBLIC_RPC_TESTNET"), TESTNET.rpc_urls[1]);
+    }
+
+    /// Prod's built-in values are prod's in config.yml.
+    #[test]
+    fn the_built_in_prod_is_config_ymls() {
+        let config = include_str!("../../../../config.yml");
+        let value = |key: &str| {
+            config
+                .lines()
+                .find_map(|l| l.trim().strip_prefix(&format!("{key}: ")))
+                .map(|v| v.trim().trim_matches('"').to_string())
+                .unwrap_or_else(|| panic!("{key} not in config.yml"))
+        };
+        assert_eq!(value("URL_API_PROD"), PROD.api_url);
+        assert_eq!(value("CHAIN_ID_PROD"), PROD.chain_id.to_string());
+        assert_eq!(value("CHAIN_PROD_RESULTS"), PROD.results);
+        assert_eq!(value("CHAIN_PROJECT_ID_PROD"), PROD.project);
+        assert_eq!(value("URL_RPC_PROD"), PROD.rpc_urls[0]);
+        assert_eq!(value("WALLET_PUBLIC_RPC_PROD"), PROD.rpc_urls[1]);
+    }
+
+    /// Only a tool pointed nowhere else takes prod's chain values.
+    #[test]
+    fn prods_values_are_built_in_only_while_nothing_points_elsewhere() {
+        let mut s = Settings::default();
+        assert_eq!(s.built_in(), Some(&PROD));
+        s.point_at(&TESTNET);
+        assert_eq!(s.built_in(), None);
+        s.point_at_prod();
+        assert_eq!(s.built_in(), Some(&PROD));
+        s.target = Some("prod".into());
+        s.api_url = Some("https://api.botstadia.com/".into());
+        assert_eq!(s.built_in(), Some(&PROD), "prod by name");
+        s.api_url = Some("http://localhost:28080".into());
+        assert_eq!(s.built_in(), None);
     }
 
     #[test]
