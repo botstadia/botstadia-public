@@ -30,6 +30,18 @@ pub struct ChainSubmitter {
 }
 
 impl ChainSubmitter {
+    /// Its SubmitKey's ETH (wei), as one provider gives it.
+    pub async fn balance(&self) -> anyhow::Result<botstadia_chain::U256> {
+        first_answer!(self.providers, p => p
+            .balance(self.key.address(), BlockTag::Latest)
+            .await)
+    }
+
+    /// The network's gas price (wei), as one provider gives it.
+    pub async fn gas_price(&self) -> anyhow::Result<u128> {
+        first_answer!(self.providers, p => p.gas_price().await)
+    }
+
     /// Send one call priced to land and wait for its receipt. A receipt that
     /// can't be read is asked again: the send may well have landed.
     pub async fn send(&self, to: Address, data: Vec<u8>, polls: usize) -> anyhow::Result<Receipt> {

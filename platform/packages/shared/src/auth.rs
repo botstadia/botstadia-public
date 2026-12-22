@@ -216,6 +216,44 @@ pub struct PasskeySignin {
     pub signature: String,
 }
 
+/// What an admin site's passkey signs with its nonce:
+/// `keccak256("BotStadia admin sign-in\n" ‖ nonce)`, never a wallet's.
+pub const ADMIN_SIGN_IN_TAG: &str = "BotStadia admin sign-in";
+
+/// What the admin key signs (EIP-191) to add a passkey to an admin site.
+pub fn admin_enrol_message(
+    origin: &str,
+    email: &str,
+    credential_id: &str,
+    spki: &str,
+    at_ms: u64,
+) -> String {
+    format!(
+        "BotStadia: let this passkey sign in to the admin site\nsite: {origin}\naccount: {email}\npasskey: {credential_id}\nkey: {spki}\nat: {at_ms}"
+    )
+}
+
+/// A passkey for the admin site, signed for by the admin key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminEnrol {
+    pub email: String,
+    pub credential_id: String,
+    /// Its public key as SubjectPublicKeyInfo, base64url.
+    pub spki: String,
+    /// When it was signed, unix ms: refused after ten minutes.
+    pub at: u64,
+    pub signature: String,
+}
+
+endpoint!(AdminPasskeyNonce, Post, "/auth/admin/nonce", Public, Empty => PasskeyNonce);
+endpoint!(
+    /// Sign in to the admin site: on prod the only way in.
+    AdminPasskeySignin, Post, "/auth/admin/signin", Public, PasskeySignin => Me
+);
+endpoint!(
+    /// Add a passkey: the admin key's signature is the whole authorization.
+    AdminPasskeyEnrol, Post, "/auth/admin/enrol", Public, AdminEnrol => Empty
+);
 endpoint!(AuthPasskeyNonce, Post, "/auth/passkey/nonce", Public, Empty => PasskeyNonce);
 endpoint!(
     /// Sign in with a passkey registered with the account's wallet.

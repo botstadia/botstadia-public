@@ -90,12 +90,22 @@ pub struct Receipt {
     pub status: u64,
     #[serde(deserialize_with = "hex_u64")]
     pub gas_used: u64,
+    #[serde(default, deserialize_with = "hex_u128_opt")]
+    pub effective_gas_price: Option<u128>,
+    /// What the L2 charged for posting it to Ethereum, beside its own gas.
+    #[serde(default, deserialize_with = "hex_u128_opt")]
+    pub l1_fee: Option<u128>,
     pub logs: Vec<Log>,
 }
 
 impl Receipt {
     pub fn succeeded(&self) -> bool {
         self.status == 1
+    }
+
+    /// What its sender paid (wei).
+    pub fn cost_wei(&self) -> u128 {
+        u128::from(self.gas_used) * self.effective_gas_price.unwrap_or(0) + self.l1_fee.unwrap_or(0)
     }
 }
 

@@ -11,7 +11,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use botstadia_chain::{U256, float};
 use botstadia_enclave::batch::{BatchLimits, Batcher};
+use botstadia_enclave::batching::Batching;
 use botstadia_enclave::boot::{self, Pace};
 use botstadia_enclave::bundle_key::{self, Context, Holding};
 use botstadia_enclave::chain_view::{TwoProviders, client, head_time};
@@ -49,6 +51,9 @@ fn flat_cpu(core: usize) {
             }
         });
 }
+
+/// How far ahead of the chain's its clock may be and still take a session.
+const CLOCK_AHEAD_S: u64 = 15 * 60;
 
 /// How often a holder looks for handover messages.
 const SERVE_MS: u64 = 1_000;
@@ -121,7 +126,7 @@ async fn refuse_to_serve<T: botstadia_enclave::client::Transport>(
         tokio::select! {
             _ = &mut stop => {
                 log("draining");
-                runner.drain_idle(true);
+                runner.drain_idle(now_ms(), true);
             }
             _ = tokio::time::sleep(Duration::from_millis(250)) => {}
         }
@@ -339,27 +344,30 @@ async fn run() -> anyhow::Result<()> {
     log("approved and funded: taking work");
 
     let machine = Arc::new(machine);
+    let own = Batching::own(s.window_ms);
     let batcher = Arc::new(Batcher::new(
         s.results,
         BatchLimits {
-            window_ms: s.window_ms,
+            unit_ms: s.window_ms,
+            window_ms: own.window_ms,
             size: 40,
-            age_ms: s.window_ms * 10,
+            age_ms: own.result_age_ms,
             hold_polls: 20,
             give_up_ms: botstadia_enclave::constants::RESULT_DEADLINE_S * 1000,
         },
     ));
-    // Anchors: one batch per window, never held past it.
+    // Anchors: one batch per window, held past it only by the gas cap.
     let anchors = Arc::new(Batcher::new(
         s.results,
         BatchLimits {
-            window_ms: s.window_ms,
+            unit_ms: s.window_ms,
+            window_ms: own.window_ms,
             size: 40,
-            age_ms: s.window_ms,
+            age_ms: own.anchor_age_ms,
             hold_polls: 20,
-            // An anchor not sent within its window goes back to its job,
-            // which ends it rather than anchor late.
-            give_up_ms: s.window_ms,
+            // One whose sends still fail once it could be held no longer
+            // goes back to its job, which gives the session back.
+            give_up_ms: own.anchor_age_ms,
         },
     ));
     let executor = JobExecutor {
@@ -409,11 +417,20 @@ async fn run() -> anyhow::Result<()> {
         runner.status.insert("instance".into(), name.into());
         runner.status.insert("zone".into(), zone.into());
     }
+    runner.status.insert(
+        "budget_versions".into(),
+        botstadia_host::budget::LIVE
+            .iter()
+            .map(|v| v.id)
+            .collect::<Vec<_>>()
+            .into(),
+    );
     let mut checked_maintenance = 0u64;
     let mut holding = Holding::default();
-    let mut draining = false;
+    let (mut draining, mut stopping) = (false, false);
     let (mut served, mut reconnected) = (0u64, now_ms());
-    let mut flushed = 0u64;
+    // Gas over the cap, as read at the last boundary.
+    let mut over_cap = false;
     let mut stop = Box::pin(stopped());
     loop {
         let now = now_ms();
@@ -437,33 +454,56 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
         }
-        let (held, oldest) = batcher.held(now);
-        runner.status.insert("held_results".into(), held.into());
-        runner
-            .status
-            .insert("held_age_windows".into(), oldest.into());
-        match runner.step(now).await {
-            Ok(step) => {
-                if let Some(id) = &step.claimed {
-                    log(&format!("claimed {id}"));
-                }
-            }
-            Err(e) => log(&format!("step failed: {e:#}")),
-        }
-        // The boundary is the clock's, and both batchers are asked whatever
-        // the step came to: the api is never in a result's path, so one that
-        // fails or hangs holds no batch (TRUST.md#submitting-results).
-        let window = now / s.window_ms.max(1);
-        let boundary = window != flushed;
-        flushed = window;
-        // Each provider's calls and refusals over the window just ended:
-        // taken at the boundary, like the rest of what changes with work.
+        // The boundary is the clock's, and what's held goes before the api
+        // is spoken to: it's never in a result's path, so one that fails,
+        // hangs or answers slowly holds no batch
+        // (TRUST.md#submitting-results).
+        let boundary = runner.at_boundary(now);
+        let mut eth = None;
+        // Told to stop, what an earlier window left held goes at once: the
+        // next boundary may be past the stop's grace. It's still only what
+        // was held as this window began, so it says nothing of when.
+        let last_call = std::mem::take(&mut stopping);
         if boundary {
+            // At every boundary, held entries or not, so the reads say
+            // nothing. A price no provider gives holds nothing.
+            let (price, balance) = tokio::join!(submitter.gas_price(), submitter.balance());
+            let price = price.ok();
+            eth = price.zip(balance.ok());
+            let b = runner.batching();
+            over_cap = price.is_some_and(|p| p > b.gas_cap_wei);
+            let gwei = |wei: u128| wei as f64 / 1e9;
+            runner.status.insert(
+                "gas".into(),
+                serde_json::json!({
+                    "price_gwei": price.map(gwei),
+                    "cap_gwei": gwei(b.gas_cap_wei),
+                    "over_cap": over_cap,
+                }),
+            );
+            runner.status.insert(
+                "batching".into(),
+                serde_json::json!({
+                    "window_seconds": b.window_ms / 1000,
+                    "anchor_age_limit_seconds": b.anchor_age_ms / 1000,
+                    "result_age_limit_seconds": b.result_age_ms / 1000,
+                }),
+            );
+            // Each provider's calls and refusals over the window just ended.
             runner
                 .status
                 .insert("rpc".into(), botstadia_enclave::rpc::health().report());
+            // As the boundary found them, before they're sent.
+            let (held, oldest) = batcher.held(now);
+            runner.status.insert("held_results".into(), held.into());
+            runner
+                .status
+                .insert("held_age_windows".into(), oldest.into());
         }
-        if anchors.due(now, boundary)
+        // A machine being stopped has a couple of minutes: no price is worth
+        // losing what it holds.
+        let wait_for_gas = over_cap && !draining;
+        if anchors.due(now, boundary || last_call, wait_for_gas)
             && let Err(e) = anchors
                 .flush(&submitter, now, || {
                     tokio::time::sleep(Duration::from_millis(250))
@@ -472,7 +512,7 @@ async fn run() -> anyhow::Result<()> {
         {
             log(&format!("anchor batch failed, retrying next window: {e:#}"));
         }
-        if batcher.due(now, boundary)
+        if batcher.due(now, boundary || last_call, wait_for_gas)
             && let Err(e) = batcher
                 .flush(&submitter, now, || {
                     tokio::time::sleep(Duration::from_millis(250))
@@ -481,6 +521,50 @@ async fn run() -> anyhow::Result<()> {
         {
             log(&format!("batch failed, retrying next window: {e:#}"));
         }
+        // At a boundary, the one now says it instead.
+        if last_call && !boundary {
+            runner.drain_idle(now, batcher.is_empty() && anchors.is_empty());
+        }
+        if boundary {
+            let needed = |sessions| eth.map(|(price, _)| float::needs(price, sessions));
+            let covered = eth.is_none_or(|(price, balance)| {
+                balance >= U256::from(float::needs(price, runner.held() + 1))
+            });
+            let overdue = batcher.overdue(now);
+            // Its clock is the one it booted with, for good. One ahead of the
+            // chain's would give up on a session it anchored, so it takes
+            // none; a chain stopped as long looks the same, and is reason
+            // enough too. A head nobody gives says nothing.
+            let ahead = head_time(&submitter.providers)
+                .await
+                .ok()
+                .map(|head| (now / 1000).saturating_sub(head));
+            let clock = ahead.is_none_or(|s| s <= CLOCK_AHEAD_S);
+            runner.sessions = covered && !overdue && clock;
+            runner.status.insert("clock_ahead".into(), (!clock).into());
+            runner
+                .status
+                .insert("results_overdue".into(), overdue.into());
+            runner.status.insert(
+                "eth".into(),
+                serde_json::json!({
+                    "balance_wei": eth.map(|(_, b)| b.to_string()),
+                    "needed_wei": needed(runner.held()).map(|n| n.to_string()),
+                    "covers_another": covered,
+                }),
+            );
+        }
+        match runner.step(now).await {
+            Ok(step) => {
+                if let Some(id) = &step.claimed {
+                    log(&format!("claimed {id}"));
+                }
+            }
+            Err(e) => log(&format!("step failed: {e:#}")),
+        }
+        let b = runner.batching();
+        batcher.set(b.window_ms, b.result_age_ms);
+        anchors.set(b.window_ms, b.anchor_age_ms);
         // A provider dropped when it last connected comes back, so a holder
         // can hand over whichever two answer by then.
         if now >= reconnected + RECONNECT_MS {
@@ -520,8 +604,9 @@ async fn run() -> anyhow::Result<()> {
             tokio::select! {
                 _ = &mut stop => {
                     log("draining");
-                    runner.drain_idle(batcher.held(now_ms()).0 == 0);
+                    runner.drain_idle(now_ms(), batcher.is_empty() && anchors.is_empty());
                     draining = true;
+                    stopping = true;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }

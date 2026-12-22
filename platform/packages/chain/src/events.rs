@@ -28,6 +28,8 @@ pub enum Event {
     ResultsWithdrawn(Results::Withdrawn),
     OperatorChanged(Results::OperatorChanged),
     PostsClosed(Results::PostsClosed),
+    AdminTransferred(Results::AdminTransferred),
+    ResultsRenounced(Results::Renounced),
     PoolOpened(Settlement::PoolOpened),
     WeekPoolOpened(Settlement::WeekPoolOpened),
     WeekBet(Settlement::WeekBet),
@@ -39,6 +41,8 @@ pub enum Event {
     BuilderPaid(Settlement::BuilderPaid),
     StatementRecorded(Settlement::StatementRecorded),
     BettingSwitched(Settlement::BettingSwitched),
+    TreasuryChanged(Settlement::TreasuryChanged),
+    SettlementRenounced(Settlement::Renounced),
     OrderSet(StandingOrders::OrderSet),
     Filled(StandingOrders::Filled),
     Deposited(StandingOrders::Deposited),
@@ -117,6 +121,8 @@ decoded! {
         Results::Withdrawn => ResultsWithdrawn,
         Results::OperatorChanged => OperatorChanged,
         Results::PostsClosed => PostsClosed,
+        Results::AdminTransferred => AdminTransferred,
+        Results::Renounced => ResultsRenounced,
     }
     settlement {
         Settlement::PoolOpened => PoolOpened,
@@ -130,6 +136,8 @@ decoded! {
         Settlement::BuilderPaid => BuilderPaid,
         Settlement::StatementRecorded => StatementRecorded,
         Settlement::BettingSwitched => BettingSwitched,
+        Settlement::TreasuryChanged => TreasuryChanged,
+        Settlement::Renounced => SettlementRenounced,
     }
     standing_orders {
         StandingOrders::OrderSet => OrderSet,

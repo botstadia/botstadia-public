@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::anchor::{Anchored, room_to_anchor, wait_final};
 use crate::batch::{Batcher, Entry, Landed};
+use crate::batching::Batching;
 use crate::bundle_key::BundleKey;
 use crate::cdn::AnyCdn;
 use crate::chain_view::{ChainView, TwoProviders, client, serving};
@@ -220,7 +221,7 @@ impl JobExecutor {
                 held.payload.close,
                 latest.saturating_sub(finalized),
                 longest,
-                self.settings.window_ms / 1000,
+                Batching::longest_waits_s(self.settings.window_ms),
             ) {
                 eprintln!("not anchoring {session:#x}: the finality lag leaves its result no room");
                 return Ok(given_back(
@@ -467,11 +468,19 @@ impl JobExecutor {
     }
 }
 
+/// Now, in unix ms: the wall clock as first read, carried on by the
+/// monotonic one. So it never steps, back (which would hold a batch) or
+/// forward (which would make a boundary the clock's grid doesn't have).
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static START: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
+    let (began, at) = START.get_or_init(|| {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        (std::time::Instant::now(), wall)
+    });
+    at + began.elapsed().as_millis() as u64
 }
 
 impl Executor for JobExecutor {

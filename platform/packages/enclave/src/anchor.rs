@@ -87,11 +87,11 @@ impl RunOnce {
 /// lag before it anchors). The session runs once its anchor is final (the
 /// lag) and past the minimum age after it, which runs alongside and is
 /// waited before play, then takes at most the longest session the arena
-/// allows; and the anchor's and the result's batches each wait up to a
-/// window. The contract judges the deadline when the result is included, so
+/// allows; and the anchor's and the result's batches together wait up to
+/// `waits_s`, the image's ceiling whatever is set. The contract judges the deadline when the result is included, so
 /// the result's own finality isn't needed.
-pub fn room_to_anchor(now: u64, close: u64, lag_s: u64, longest_s: u64, window_s: u64) -> bool {
-    let needed = lag_s.max(crate::executor::RESULT_MIN_AGE_S) + longest_s + 2 * window_s;
+pub fn room_to_anchor(now: u64, close: u64, lag_s: u64, longest_s: u64, waits_s: u64) -> bool {
+    let needed = lag_s.max(crate::executor::RESULT_MIN_AGE_S) + longest_s + waits_s;
     now.saturating_add(needed) <= close + crate::constants::RESULT_DEADLINE_S
 }
 
@@ -198,13 +198,13 @@ mod tests {
     fn a_lagging_chain_leaves_no_room_to_anchor() {
         let close = 1_000_000;
         let deadline = crate::constants::RESULT_DEADLINE_S;
-        assert!(room_to_anchor(close, close, 60, 600, 180));
-        assert!(!room_to_anchor(close, close, deadline, 600, 180));
+        assert!(room_to_anchor(close, close, 60, 600, 360));
+        assert!(!room_to_anchor(close, close, deadline, 600, 360));
         // The minimum age runs alongside the finality wait, then it plays.
         let age = crate::executor::RESULT_MIN_AGE_S;
-        let late = close + deadline - age - age / 2 - 2 * 180;
-        assert!(room_to_anchor(late, close, age / 2, age / 2, 180));
-        assert!(!room_to_anchor(late + 1, close, age / 2, age / 2, 180));
+        let late = close + deadline - age - age / 2 - 360;
+        assert!(room_to_anchor(late, close, age / 2, age / 2, 360));
+        assert!(!room_to_anchor(late + 1, close, age / 2, age / 2, 360));
         assert!(!room_to_anchor(close + deadline, close, 0, 0, 0));
     }
 }

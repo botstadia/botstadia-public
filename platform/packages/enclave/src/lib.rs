@@ -17,6 +17,7 @@ compile_error!("the testnet's and the devnet's builds are enclave images: no moc
 pub mod anchor;
 pub mod attest;
 pub mod batch;
+pub mod batching;
 pub mod boot;
 pub mod bundle_key;
 pub mod canary;

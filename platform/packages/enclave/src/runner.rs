@@ -23,9 +23,11 @@ use botstadia_shared::api::Empty;
 use botstadia_shared::error::ApiError;
 use botstadia_shared::platform::{
     ClaimAsk, FleetClaim, FleetDeregister, FleetFinish, FleetHeartbeat, JobDone, JobOffer,
+    RunnerSettings,
 };
 use serde_json::{Value, json};
 
+use crate::batching::Batching;
 use crate::client::{Machine, Transport};
 
 /// What a job came to: `done`, `failed`, `fault` or `release`, and its
@@ -76,10 +78,11 @@ pub struct Step {
 pub struct Runner<T, E> {
     pub machine: std::sync::Arc<Machine<T>>,
     executor: std::sync::Arc<E>,
-    window_ms: u64,
+    batching: Batching,
     slots: usize,
     kinds: Vec<String>,
-    last_window: Option<u64>,
+    /// The next batch-window boundary (ms).
+    next: u64,
     held: Vec<Held>,
     draining: bool,
     /// Its own token's OS is below the image's minimum: it serves nothing
@@ -90,6 +93,10 @@ pub struct Runner<T, E> {
     /// Whether it may take work: its SubmitKey approved and funded
     /// (TRUST.md#submitkey-lifecycle).
     pub ready: bool,
+    /// Whether it may take a session: not while a result it holds is older
+    /// than its window, so a stall can't compound, or while its ETH wouldn't
+    /// cover what submitting it takes (TRUST.md#submitting-results).
+    pub sessions: bool,
     /// The rest of the heartbeat, kept current by the other parts (the
     /// BundleKey, approval, balance, held results, providers' health).
     pub status: serde_json::Map<String, Value>,
@@ -106,15 +113,16 @@ impl<T: Transport, E: Executor> Runner<T, E> {
         Self {
             machine,
             executor: std::sync::Arc::new(executor),
-            window_ms: window_ms.max(1),
+            batching: Batching::own(window_ms),
             slots: slots.max(1),
             kinds: kinds.iter().map(|k| k.to_string()).collect(),
-            last_window: None,
+            next: 0,
             held: Vec::new(),
             draining: false,
             os_below_minimum: false,
             gone: false,
             ready: false,
+            sessions: true,
             status: serde_json::Map::new(),
         }
     }
@@ -131,12 +139,33 @@ impl<T: Transport, E: Executor> Runner<T, E> {
     /// couple of minutes, often less than a window (found on the testnet:
     /// stopped at 10:00:25, powered off before the 10:03 boundary, never
     /// deregistered, so taken for an unexpected stop). With nothing held,
-    /// no end time is revealed by not waiting.
-    pub fn drain_idle(&mut self, nothing_else_held: bool) {
+    /// no end time is revealed by not waiting. Holding something, it goes by
+    /// the image's own window from here, whatever longer one was set.
+    pub fn drain_idle(&mut self, now: u64, nothing_else_held: bool) {
         self.draining = true;
+        self.batching = Batching::own(self.batching.unit_ms);
+        self.aim(now);
         if nothing_else_held && self.held.is_empty() {
-            self.last_window = None;
+            self.next = 0;
         }
+    }
+
+    /// The batch settings in force ([`crate::batching`]).
+    pub fn batching(&self) -> Batching {
+        self.batching
+    }
+
+    /// Whether [`step`](Self::step) at `now` is at a batch-window boundary.
+    pub fn at_boundary(&self, now: u64) -> bool {
+        // Further from the next than a window: the clock was set back.
+        now >= self.next || self.next - now > self.batching.window_ms
+    }
+
+    /// The boundary after `now`. Every window is whole windows of the
+    /// image's, so every boundary is on its grid.
+    fn aim(&mut self, now: u64) {
+        let w = self.batching.window_ms;
+        self.next = (now / w + 1) * w;
     }
 
     /// Its own token's OS is below the image's minimum: never take work,
@@ -160,7 +189,10 @@ impl<T: Transport, E: Executor> Runner<T, E> {
         body.insert("slots".into(), json!(self.slots));
         body.insert("draining".into(), json!(self.draining));
         body.insert("os_below_minimum".into(), json!(self.os_below_minimum));
-        body.insert("boundary".into(), json!(now - now % self.window_ms));
+        body.insert(
+            "boundary".into(),
+            json!(now - now % self.batching.window_ms),
+        );
         Value::Object(body)
     }
 
@@ -212,11 +244,10 @@ impl<T: Transport, E: Executor> Runner<T, E> {
                 }
             }
         }
-        let window = now / self.window_ms;
-        if self.last_window == Some(window) {
+        if !self.at_boundary(now) {
             return Ok(out);
         }
-        self.last_window = Some(window);
+        self.aim(now);
         out.boundary = true;
 
         // A session given back before its anchor reveals no outcome, so it's
@@ -249,19 +280,31 @@ impl<T: Transport, E: Executor> Runner<T, E> {
             return Ok(out);
         }
 
-        let _: Empty = self
+        let asked: RunnerSettings = self
             .machine
             .call::<FleetHeartbeat, _, _>(self.heartbeat_body(now))
             .await?;
+        if !self.draining {
+            self.batching = Batching::asked(self.batching.unit_ms, &asked);
+            self.aim(now);
+        }
 
         if self.ready && !self.draining && !self.os_below_minimum && self.held.len() < self.slots {
+            let kinds: Vec<String> = self
+                .kinds
+                .iter()
+                .filter(|k| self.sessions || *k != "session")
+                .cloned()
+                .collect();
             let offer: Option<JobOffer> = self
                 .machine
                 .call::<FleetClaim, _, _>(ClaimAsk {
-                    kinds: self.kinds.clone(),
+                    kinds: kinds.clone(),
                     held: self.held.iter().map(|h| h.offer.id.clone()).collect(),
                 })
-                .await?;
+                .await?
+                // Never a kind it didn't ask for, whatever the api answers.
+                .filter(|o: &JobOffer| kinds.contains(&o.kind));
             if let Some(offer) = offer {
                 let (tx, rx) = mpsc::channel();
                 let executor = self.executor.clone();
