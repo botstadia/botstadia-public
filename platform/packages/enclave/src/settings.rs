@@ -118,6 +118,24 @@ mod tests {
 
     #[test]
     fn an_image_takes_only_its_launch_vars() {
+        use crate::constants::{self, Target};
+        // The chain this build's own image serves, and its keyless RPCs.
+        let (chain_id, rpc_urls) = match constants::TARGET {
+            Target::Prod => (
+                8453,
+                [
+                    "https://mainnet.base.org",
+                    "https://base-rpc.publicnode.com",
+                ],
+            ),
+            _ => (
+                84532,
+                [
+                    "https://sepolia.base.org",
+                    "https://base-sepolia-rpc.publicnode.com",
+                ],
+            ),
+        };
         let env = |name: &str| -> anyhow::Result<String> {
             assert!(
                 IMAGE_LAUNCH_VARS.contains(&name),
@@ -125,32 +143,23 @@ mod tests {
             );
             Ok(match name {
                 "BOTSTADIA_API_URL" => "https://api.example".into(),
-                "BOTSTADIA_CHAIN_ID" => "84532".into(),
+                "BOTSTADIA_CHAIN_ID" => chain_id.to_string(),
                 "BOTSTADIA_RESULTS" => "0x40b96dF6D229d984Bc1400fA7A151c3423792E00".into(),
                 _ => unreachable!(),
             })
         };
         match Settings::for_image(&env) {
             Ok(s) => {
-                assert_eq!(
-                    crate::constants::TARGET != crate::constants::Target::Prod,
-                    s.chain_id == 84532
-                );
+                assert_eq!(s.chain_id, chain_id);
                 // The keyless ones until the api hands over the keys.
-                assert_eq!(
-                    s.rpc_urls,
-                    [
-                        "https://sepolia.base.org",
-                        "https://base-sepolia-rpc.publicnode.com"
-                    ]
-                );
+                assert_eq!(s.rpc_urls, rpc_urls);
                 assert!(s.keyed_chain.is_some());
-                assert_eq!(s.cdn, crate::constants::CDN);
+                assert_eq!(s.cdn, constants::CDN);
                 assert_eq!(s.project, "botstadia");
             }
-            // Prod's image serves no chain yet.
+            // Prod's image serves no chain until its verifier is set.
             Err(e) => {
-                assert!(crate::constants::CHAINS.is_empty());
+                assert!(constants::CHAINS.is_empty());
                 assert!(e.to_string().contains("serves no chain"));
             }
         }

@@ -107,9 +107,21 @@ impl Contracts {
     }
 
     /// Safe's and Circle's contracts as deployed on Base and Base Sepolia,
-    /// with this target's chain, USDC and settlement contract.
+    /// with this target's chain, USDC and settlement contract. Safe's are at
+    /// one address on both; Circle's v0.7 Paymaster and USDC's `name()`, which
+    /// its permits sign, differ.
     pub fn base(chain_id: u64, usdc: Address, settlement: Address) -> Self {
         use alloy_primitives::address;
+        let (paymaster, usdc_name) = match chain_id {
+            8453 => (
+                address!("0x6C973eBe80dCD8660841D4356bf15c32460271C9"),
+                "USD Coin".to_string(),
+            ),
+            _ => (
+                address!("0x31BE08D380A21fc740883c0BC434FcFc88740b58"),
+                default_usdc_name(),
+            ),
+        };
         Self {
             chain_id,
             entry_point: address!("0x0000000071727De22E5E9d8BAf0edAc6f37da032"),
@@ -123,8 +135,8 @@ impl Contracts {
             webauthn_signer_factory: address!("0x1d31F259eE307358a26dFb23EB365939E8641195"),
             p256_verifiers: Self::pack_verifiers(0x100, Address::ZERO),
             usdc,
-            usdc_name: default_usdc_name(),
-            paymaster: address!("0x31BE08D380A21fc740883c0BC434FcFc88740b58"),
+            usdc_name,
+            paymaster,
             fallback_paymaster: Some(address!("0x777777777777AeC03fd955926DbF81597e66834C")),
             settlement,
             standing_orders: None,
@@ -136,9 +148,10 @@ impl Contracts {
 mod tests {
     use super::*;
 
-    /// `config.yml`'s testnet wallet contracts are Safe's and Circle's as
-    /// deployed, the precompile alone for P-256, and our testnet USDC and
-    /// settlement: what the api, the keeper, the site and the exit page read.
+    /// `config.yml`'s wallet contracts, the testnet's and prod's, are Safe's
+    /// and Circle's as deployed on their chain, the precompile alone for
+    /// P-256, and our USDC, settlement and standing orders: what the api, the
+    /// keeper, the site and the exit page read.
     #[test]
     fn the_configured_contracts_are_the_deployed_ones() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.yml");
@@ -148,40 +161,37 @@ mod tests {
                 .lines()
                 .find(|l| l.trim_start().starts_with(&format!("{key}:")))
                 .unwrap_or_else(|| panic!("{key} in config.yml"));
-            line.split_once(':')
-                .unwrap()
-                .1
-                .trim()
-                .trim_matches('"')
-                .to_string()
+            let value = line.split_once(':').unwrap().1.trim().trim_matches('"');
+            // Prod's contracts before they're deployed.
+            match value {
+                "UNSET" => Address::ZERO.to_string(),
+                v => v.to_string(),
+            }
         };
-        let start = config.find("WALLET_CONTRACTS_TESTNET: >-").unwrap();
-        let block: String = config[start..]
-            .lines()
-            .skip(1)
-            .take_while(|l| l.starts_with("    "))
-            .collect::<Vec<_>>()
-            .join(" ")
-            .replace("{{.CHAIN_TOKEN_TESTNET}}", &value("CHAIN_TOKEN_TESTNET"))
-            .replace(
-                "{{.CHAIN_TESTNET_SETTLEMENT}}",
-                &value("CHAIN_TESTNET_SETTLEMENT"),
-            )
-            .replace(
-                "{{.WALLET_FALLBACK_PAYMASTER}}",
-                &value("WALLET_FALLBACK_PAYMASTER"),
-            )
-            .replace(
-                "{{.CHAIN_TESTNET_STANDING_ORDERS}}",
-                &value("CHAIN_TESTNET_STANDING_ORDERS"),
+        for (target, chain_id) in [("TESTNET", 84532), ("PROD", 8453)] {
+            let start = config
+                .find(&format!("WALLET_CONTRACTS_{target}: >-"))
+                .unwrap();
+            let mut block = config[start..]
+                .lines()
+                .skip(1)
+                .take_while(|l| l.starts_with("    "))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let token = format!("CHAIN_TOKEN_{target}");
+            let settlement = format!("CHAIN_{target}_SETTLEMENT");
+            let orders = format!("CHAIN_{target}_STANDING_ORDERS");
+            for key in [&token, &settlement, &orders, "WALLET_FALLBACK_PAYMASTER"] {
+                block = block.replace(&format!("{{{{.{key}}}}}"), &value(key));
+            }
+            let parsed: Contracts = serde_json::from_str(&block).unwrap();
+            let mut expected = Contracts::base(
+                chain_id,
+                value(&token).parse().unwrap(),
+                value(&settlement).parse().unwrap(),
             );
-        let parsed: Contracts = serde_json::from_str(&block).unwrap();
-        let mut expected = Contracts::base(
-            84532,
-            value("CHAIN_TOKEN_TESTNET").parse().unwrap(),
-            value("CHAIN_TESTNET_SETTLEMENT").parse().unwrap(),
-        );
-        expected.standing_orders = Some(value("CHAIN_TESTNET_STANDING_ORDERS").parse().unwrap());
-        assert_eq!(parsed, expected);
+            expected.standing_orders = Some(value(&orders).parse().unwrap());
+            assert_eq!(parsed, expected, "{target}");
+        }
     }
 }

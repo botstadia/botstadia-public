@@ -108,6 +108,10 @@ fn rpc_pair(s: &Settings) -> Result<(Client<Http>, Client<Http>)> {
     let urls = s
         .rpc_urls
         .clone()
+        .or_else(|| {
+            let t = s.built_in()?;
+            Some(t.rpc_urls.iter().map(|u| u.to_string()).collect())
+        })
         .ok_or_else(|| anyhow!("no RPC providers configured (BOTSTADIA_RPC_URLS)"))?;
     let a = urls
         .first()
@@ -121,18 +125,22 @@ fn rpc_pair(s: &Settings) -> Result<(Client<Http>, Client<Http>)> {
 }
 
 fn expect(s: &Settings) -> Result<Expect> {
+    let built_in = s.built_in();
     Ok(Expect {
         chain_id: s
             .chain_id
+            .or(built_in.map(|t| t.chain_id))
             .ok_or_else(|| anyhow!("no chain id configured"))?,
         results: s
             .results
             .as_deref()
+            .or(built_in.map(|t| t.results))
             .ok_or_else(|| anyhow!("no results contract configured"))?
             .parse()?,
         project: s
             .project
             .clone()
+            .or(built_in.map(|t| t.project.to_string()))
             .ok_or_else(|| anyhow!("no project configured"))?,
     })
 }
