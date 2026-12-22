@@ -295,6 +295,22 @@ pub struct ClaimAsk {
     pub held: Vec<String>,
 }
 
+/// The answer to a heartbeat: what the admin site has set for machines
+/// (OPERATIONS.md#configuration). A value nobody set is left out, and the
+/// image's own holds; a machine keeps each inside its image's bounds. An
+/// image from before these reads it as an empty answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_window_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_age_limit_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_age_limit_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_cap_gwei: Option<u64>,
+}
+
 /// The reason a runner reports for a job whose thread panicked: a host bug,
 /// alerted as `job_panicked` (never a verdict on the bot).
 pub const JOB_PANICKED: &str = "the job panicked";
@@ -349,7 +365,7 @@ endpoint!(
     /// Register a boot, on its attestation token alone.
     FleetRegister, Post, "/fleet/register", Public, Registration => Registered
 );
-endpoint!(FleetHeartbeat, Post, "/fleet/heartbeat", Machine, Signed<serde_json::Value> => Answer<Empty>);
+endpoint!(FleetHeartbeat, Post, "/fleet/heartbeat", Machine, Signed<serde_json::Value> => Answer<RunnerSettings>);
 endpoint!(FleetHolders, Post, "/fleet/holders", Machine, Signed<Empty> => Answer<Vec<Holder>>);
 endpoint!(FleetRelaySend, Post, "/fleet/relay/send", Machine, Signed<RelaySend> => Answer<Empty>);
 endpoint!(FleetRelayInbox, Post, "/fleet/relay/inbox", Machine, Signed<Empty> => Answer<Vec<RelayMessage>>);
@@ -1001,6 +1017,144 @@ pub struct KnobValue {
     pub value: serde_json::Value,
 }
 
+/// A knob as the admin site lists it: its value, what it does, and who last
+/// changed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnobRow {
+    pub key: String,
+    pub value: serde_json::Value,
+    pub default: serde_json::Value,
+    pub group: String,
+    /// Its name and what it does, in plain words.
+    pub title: String,
+    pub about: String,
+    /// Unix ms, and the admin's email, once anyone has set it.
+    pub updated_at: Option<u64>,
+    pub updated_by: Option<String>,
+}
+
+/// One timelocked thing the results contract trusts: an enclave image, a
+/// Google root certificate or a verifier.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainGate {
+    /// `image`, `root` or `verifier`.
+    pub kind: String,
+    pub id: String,
+    /// Unix seconds by block time; 0 once withdrawn.
+    pub ready_at: u64,
+    pub revoked: bool,
+    pub retired: bool,
+    /// A verifier's contract and the guest image id it checks.
+    pub verifier: Option<String>,
+    pub guest_image_id: Option<String>,
+    /// When an image was marked for retirement (unix ms), if it is.
+    #[serde(default)]
+    pub marked_at: Option<u64>,
+    /// Why it can't be retired yet, for one that's approved.
+    #[serde(default)]
+    pub holds: Vec<ChainHold>,
+}
+
+/// One reason a machine can't be drained, or an image, a root or a verifier
+/// retired, yet (TRUST.md#retiring-and-revoking).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainHold {
+    /// A sentence for the admin.
+    pub why: String,
+    /// Not waited for by an image with a flaw a bot can reach.
+    pub flaw_waives: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainInstruction {
+    pub number: u64,
+    /// 0 once withdrawn.
+    pub ready_at: u64,
+    /// The BundleKey made under it, once an enclave's was approved.
+    pub bundle_key: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainKey {
+    pub address: String,
+    pub active: bool,
+}
+
+/// One admin action the index saw: its kind (`image_proposed`,
+/// `betting_switched`, …), what it was about, and its transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainAction {
+    pub kind: String,
+    pub id: String,
+    pub tx: String,
+    pub block: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainPost {
+    pub number: u64,
+    /// Unix seconds.
+    pub time: u64,
+    pub tx: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainSeed {
+    pub digest: String,
+    /// What the registry holds for that digest, if anything.
+    pub bot_id: Option<String>,
+    pub name: Option<String>,
+    pub arena_id: Option<String>,
+    pub tx: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainArena {
+    pub arena_id: String,
+    pub version: String,
+    pub digest: String,
+    /// Unix seconds.
+    pub published_at: u64,
+    /// The hourly post that announced it, and that post's transaction.
+    pub post: Option<u64>,
+    pub post_tx: Option<String>,
+    pub withdrawn: bool,
+}
+
+/// What's on-chain now, for the admin site's Chain tab: the contracts'
+/// admin state, and the transactions behind it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainView {
+    pub block: u64,
+    /// That block's time, which every timelock is judged by.
+    pub now: u64,
+    /// Zero once renounced.
+    pub admin: String,
+    pub operator: String,
+    pub operator_wei: u64,
+    pub renounced: bool,
+    /// When, or 0: nothing still waiting then ever takes effect.
+    pub renounced_at: u64,
+    pub pending_admin: Option<String>,
+    pub pending_admin_ready_at: u64,
+    pub posts_closed: bool,
+    pub post_count: u64,
+    pub timelock_s: u64,
+    pub betting_on: bool,
+    pub treasury: String,
+    /// Fees the contract holds for the treasury: USDC, 6 decimals.
+    pub treasury_owed: u64,
+    pub settlement_renounced: bool,
+    pub last_post: Option<ChainPost>,
+    pub gates: Vec<ChainGate>,
+    pub instructions: Vec<ChainInstruction>,
+    pub keys: Vec<ChainKey>,
+    pub seeds: Vec<ChainSeed>,
+    pub arenas: Vec<ChainArena>,
+    /// Newest first.
+    pub actions: Vec<ChainAction>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArenaPublishReq {
     pub digest: String,
@@ -1038,6 +1192,134 @@ pub struct ProofSubmit {
     pub seal: String,
 }
 
+/// The live fleet view (OPERATIONS.md#the-session-runner-fleet).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FleetView {
+    /// Unix ms, as every time here is.
+    pub now: u64,
+    /// The chain binding in use.
+    pub binding: String,
+    /// The machines on the binding in use first, newest first.
+    pub machines: Vec<Machine>,
+    pub queues: Vec<Queue>,
+    /// Newest first.
+    pub stuck: Vec<StuckJob>,
+    /// Bindings before this one that ever had a machine.
+    pub old_bindings: Vec<OldBinding>,
+    pub gas: GasSpent,
+    /// Machines, the prover, providers and hosts, a month, in dollars: set
+    /// by hand, or `None`.
+    pub fixed_monthly_usd: Option<u64>,
+}
+
+/// What the keeper's and the enclaves' transactions cost, in gwei.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GasSpent {
+    /// The last 24 hours, and the last 30 days.
+    pub day_gwei: u64,
+    pub month_gwei: u64,
+    /// 30 days at the last week's rate.
+    pub projected_gwei: u64,
+    /// The oldest counted in the last 30 days, unix ms.
+    pub since: Option<u64>,
+    pub kinds: Vec<GasKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GasKind {
+    pub kind: String,
+    pub transactions: u64,
+    pub month_gwei: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Machine {
+    /// Its SubmitKey: a new one each boot.
+    pub address: String,
+    pub binding: String,
+    pub image: String,
+    /// `registered`, `holding`, `approved`, `draining` or `revoked`.
+    pub state: String,
+    pub holds_key: bool,
+    /// The new-key instruction its BundleKey was made under.
+    pub instruction: Option<u64>,
+    pub last_seen_at: u64,
+    pub silent: bool,
+    /// What it last reported, as it sent it (TRUST.md#how-the-enclave-talks-to-the-chain).
+    pub heartbeat: serde_json::Value,
+    /// Why it can't be drained yet, for one that's working.
+    pub holds: Vec<ChainHold>,
+}
+
+/// One kind of work: how much is running and waiting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queue {
+    pub kind: String,
+    pub running: u64,
+    pub waiting: u64,
+    /// Queued, and not to be handed out yet: a session before its close.
+    pub later: u64,
+    /// Put aside by an image's mark, and queued again when it clears.
+    pub dropped: u64,
+    /// Since when the oldest has waited.
+    pub oldest: Option<u64>,
+}
+
+/// A job nothing runs again until a person queues it (BOTS.md#bundles).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StuckJob {
+    pub id: String,
+    pub kind: String,
+    /// `held`, `parked` or `failed`.
+    pub state: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub why: Option<String>,
+    pub since: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OldBinding {
+    pub binding: String,
+    /// Those not gone.
+    pub machines: u64,
+    pub retiring_since: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineDrain {
+    pub address: String,
+    /// Or give it work again.
+    pub drain: bool,
+    /// Its image has a flaw a bot can reach, so the sessions and
+    /// re-verifications only it can run aren't waited for.
+    #[serde(default)]
+    pub flaw: bool,
+}
+
+/// A bot as an admin account sees it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminBot {
+    pub id: String,
+    pub name: String,
+    pub arena_id: String,
+    pub digest: String,
+    pub state: String,
+    pub builder: Option<String>,
+    pub seed_bot: bool,
+    pub held: bool,
+    pub awaiting_rekey: bool,
+    /// Unix ms.
+    pub created_at: u64,
+}
+
+/// An id, a digest, a builder's handle or part of a name. Empty: every bot
+/// held or awaiting a rekey.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotFind {
+    pub find: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DigestOnly {
     pub digest: String,
@@ -1060,6 +1342,39 @@ pub struct BindingOnly {
     pub binding: String,
 }
 
+/// A passkey that signs in to the admin site.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminPasskey {
+    pub credential_id: String,
+    pub email: String,
+    pub created_at: u64,
+    pub last_used_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyOnly {
+    pub credential_id: String,
+}
+
+/// What each program was deployed with (`config.yml` and `.env`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsView {
+    pub api: Vec<Setting>,
+    /// As the keeper last ran.
+    pub keeper: Vec<Setting>,
+}
+
+/// One setting a program was deployed with. A secret says only whether it's
+/// set, never its value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setting {
+    pub name: String,
+    pub secret: bool,
+    /// `None` when it isn't set, and always for a secret.
+    pub value: Option<String>,
+    pub set: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Judgement {
     pub id: String,
@@ -1072,7 +1387,7 @@ pub struct Held {
     pub unanchored_sessions: Vec<String>,
 }
 
-endpoint!(AdminKnobs, Get, "/admin/knobs", Admin, Empty => Vec<KnobValue>);
+endpoint!(AdminKnobs, Get, "/admin/knobs", Admin, Empty => Vec<KnobRow>);
 endpoint!(AdminKnobSet, Post, "/admin/knobs/set", Admin, KnobValue => Empty);
 endpoint!(AdminArenaPublish, Post, "/admin/arenas/publish", Admin, ArenaPublishReq => Empty);
 endpoint!(AdminArenaWithdraw, Post, "/admin/arenas/withdraw", Admin, DigestOnly => Empty);
@@ -1089,7 +1404,16 @@ endpoint!(AdminRetirementJudge, Post, "/admin/retirements/judge", Admin, Judgeme
 endpoint!(AdminBindingRetiring, Post, "/admin/bindings/retiring", Admin, BindingOnly => Empty);
 endpoint!(AdminImageMark, Post, "/admin/images/mark", Admin, DigestOnly => Empty);
 endpoint!(AdminImageClear, Post, "/admin/images/clear", Admin, DigestOnly => Empty);
-endpoint!(AdminFleet, Get, "/admin/fleet", Admin, Empty => Vec<serde_json::Value>);
+endpoint!(AdminFleet, Get, "/admin/fleet", Admin, Empty => FleetView);
+endpoint!(AdminPasskeys, Get, "/admin/passkeys", Admin, Empty => Vec<AdminPasskey>);
+endpoint!(AdminPasskeyRemove, Post, "/admin/passkeys/remove", Admin, PasskeyOnly => Empty);
+endpoint!(AdminSettings, Get, "/admin/settings", Admin, Empty => SettingsView);
+endpoint!(AdminMachineDrain, Post, "/admin/machines/drain", Admin, MachineDrain => Empty);
+endpoint!(AdminBots, Post, "/admin/bots/find", Admin, BotFind => Vec<AdminBot>);
+endpoint!(
+    /// The contracts' admin state now, and the transactions behind it.
+    AdminChain, Get, "/admin/chain", Admin, Empty => ChainView
+);
 endpoint!(
     /// Running and recent weeks, with what the cold key signs to call one off
     /// (TRUST.md#admin-powers).

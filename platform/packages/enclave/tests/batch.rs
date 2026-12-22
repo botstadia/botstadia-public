@@ -85,6 +85,8 @@ impl ChainTx for Fake {
                     block_number: 7,
                     status: 1,
                     gas_used: 1,
+                    effective_gas_price: None,
+                    l1_fee: None,
                     logs,
                 },
             );
@@ -113,6 +115,7 @@ fn rating(i: u8) -> Entry {
 
 fn limits() -> BatchLimits {
     BatchLimits {
+        unit_ms: 1000,
         window_ms: 1000,
         size: 40,
         age_ms: 10_000,
@@ -131,8 +134,8 @@ async fn a_held_batch_is_replaced_by_a_smaller_one_at_the_same_nonce_until_all_l
     let b = Batcher::new(Address::repeat_byte(5), limits());
     let rx: Vec<_> = (1..=8).map(|i| b.queue(rating(i), 0)).collect();
     assert_eq!(b.held(2500), (8, 2));
-    assert!(b.due(1, true) && !b.due(1, false));
-    let landed = b.flush(&fake, 0, tokio::task::yield_now).await.unwrap();
+    assert!(b.due(1_000, true, false) && !b.due(1_000, false, false));
+    let landed = b.flush(&fake, 1_000, tokio::task::yield_now).await.unwrap();
     assert_eq!(landed, 8);
     for r in rx {
         assert_eq!(r.try_recv().unwrap(), Ok(7));
@@ -143,7 +146,7 @@ async fn a_held_batch_is_replaced_by_a_smaller_one_at_the_same_nonce_until_all_l
         "the replacement takes the held send's nonce"
     );
     assert!(sent[1].1 < sent[0].1, "and is smaller");
-    assert_eq!(b.held(0).0, 0);
+    assert_eq!(b.held(1_000).0, 0);
 }
 
 #[tokio::test]
@@ -156,7 +159,7 @@ async fn a_rejected_entry_is_told_why_and_the_rest_land() {
     let b = Batcher::new(Address::repeat_byte(5), limits());
     let one = b.queue(rating(1), 0);
     let two = b.queue(rating(2), 0);
-    b.flush(&fake, 0, tokio::task::yield_now).await.unwrap();
+    b.flush(&fake, 1_000, tokio::task::yield_now).await.unwrap();
     assert_eq!(one.try_recv().unwrap(), Ok(7));
     assert_eq!(two.try_recv().unwrap(), Err("already resolved".into()));
 }
@@ -166,6 +169,7 @@ fn a_batch_is_due_at_its_size_or_its_age_whatever_the_window() {
     let b = Batcher::new(
         Address::ZERO,
         BatchLimits {
+            unit_ms: 1000,
             window_ms: 1000,
             size: 2,
             age_ms: 500,
@@ -173,11 +177,21 @@ fn a_batch_is_due_at_its_size_or_its_age_whatever_the_window() {
             give_up_ms: 60_000,
         },
     );
-    let _a = b.queue(rating(1), 0);
-    assert!(!b.due(100, false));
-    assert!(b.due(600, false), "the age limit");
-    let _b = b.queue(rating(2), 600);
-    assert!(b.due(601, false), "the size limit");
+    let _a = b.queue(rating(1), 100);
+    assert!(!b.due(900, false, false), "the window it came in");
+    assert!(b.due(1_000, false, false), "the age limit");
+    let b = Batcher::new(
+        Address::ZERO,
+        BatchLimits {
+            size: 2,
+            ..limits()
+        },
+    );
+    let _a = b.queue(rating(1), 100);
+    assert!(!b.due(1_000, false, false));
+    let _b = b.queue(rating(2), 1_100);
+    assert!(!b.due(1_200, false, false), "a send now would say when");
+    assert!(b.due(2_000, false, false), "the size limit");
 }
 
 fn anchor(i: u8) -> Entry {
@@ -206,7 +220,7 @@ async fn anchors_land_in_one_batch_with_their_anchors() {
     let r1 = b.queue(anchor(1), 0);
     let r2 = b.queue(anchor(2), 0);
     let r3 = b.queue(anchor(3), 0);
-    b.flush(&fake, 0, || async {}).await.unwrap();
+    b.flush(&fake, 1_000, || async {}).await.unwrap();
     assert_eq!(fake.sent.borrow().len(), 1, "one batch");
     assert_eq!(r1.recv().unwrap(), Ok(7));
     assert_eq!(r2.recv().unwrap(), Ok(7));
@@ -232,11 +246,14 @@ async fn a_failed_send_keeps_its_batch_for_the_next_window() {
     let one = b.queue(rating(1), 0);
     let two = b.queue(rating(2), 0);
     for _ in 0..2 {
-        assert!(b.flush(&fake, 0, tokio::task::yield_now).await.is_err());
-        assert_eq!(b.held(0).0, 2, "kept, in order");
+        assert!(b.flush(&fake, 1_000, tokio::task::yield_now).await.is_err());
+        assert_eq!(b.held(1_000).0, 2, "kept, in order");
         assert!(one.try_recv().is_err() && two.try_recv().is_err());
     }
-    assert_eq!(b.flush(&fake, 0, tokio::task::yield_now).await.unwrap(), 2);
+    assert_eq!(
+        b.flush(&fake, 1_000, tokio::task::yield_now).await.unwrap(),
+        2
+    );
     assert_eq!(one.try_recv().unwrap(), Ok(7));
     assert_eq!(two.try_recv().unwrap(), Ok(7));
 }
@@ -257,13 +274,13 @@ async fn an_entry_that_never_sends_ends_its_job_with_the_reason() {
             .await
             .is_err()
     );
-    assert_eq!(b.held(0).0, 1);
+    assert_eq!(b.held(1_000).0, 1);
     assert!(
         b.flush(&fake, 60_000, tokio::task::yield_now)
             .await
             .is_err()
     );
-    assert_eq!(b.held(0).0, 0);
+    assert_eq!(b.held(1_000).0, 0);
     let why = one.try_recv().unwrap().unwrap_err();
     assert!(why.contains("KeyNotActive"), "{why}");
 }
@@ -276,6 +293,7 @@ async fn a_failed_batch_waits_for_its_window() {
         ..Default::default()
     };
     let limits = BatchLimits {
+        unit_ms: 1_000,
         window_ms: 1_000,
         size: 40,
         age_ms: 500,
@@ -284,14 +302,20 @@ async fn a_failed_batch_waits_for_its_window() {
     };
     let b = Batcher::new(Address::repeat_byte(5), limits);
     let _rx = b.queue(rating(1), 0);
-    assert!(b.due(600, false), "its age");
-    assert!(b.flush(&fake, 600, tokio::task::yield_now).await.is_err());
-    assert!(!b.due(850, false), "never again on the loop's next turn");
-    assert!(b.due(1_000, true), "at the boundary");
+    assert!(b.due(1_000, false, false), "its age");
+    assert!(b.flush(&fake, 1_000, tokio::task::yield_now).await.is_err());
+    assert!(
+        !b.due(1_850, false, false),
+        "never again on the loop's next turn"
+    );
+    assert!(b.due(1_900, true, false), "at a boundary");
     // The runner's boundary is consumed by a failing heartbeat: the next
     // window sends without one (a batch can never stall, and the api is
     // never in a result's path).
-    assert!(b.due(1_001, false), "the next window, boundary or not");
+    assert!(
+        b.due(2_000, false, false),
+        "the next window, boundary or not"
+    );
 }
 
 #[tokio::test]
@@ -302,6 +326,7 @@ async fn an_old_failure_never_sends_a_new_entry_at_once() {
         ..Default::default()
     };
     let limits = BatchLimits {
+        unit_ms: 1_000,
         window_ms: 1_000,
         size: 40,
         age_ms: 500,
@@ -311,12 +336,97 @@ async fn an_old_failure_never_sends_a_new_entry_at_once() {
     let b = Batcher::new(Address::repeat_byte(5), limits);
     let _rx = b.queue(rating(1), 0);
     // Given up: the queue empties, the failure stands.
-    assert!(b.flush(&fake, 600, tokio::task::yield_now).await.is_err());
-    assert_eq!(b.held(600).0, 0);
+    assert!(b.flush(&fake, 1_000, tokio::task::yield_now).await.is_err());
+    assert!(b.is_empty());
     let _rx = b.queue(rating(2), 5_100);
     assert!(
-        !b.due(5_100, false),
+        !b.due(5_100, false, false),
         "a send now would say when the session ended"
     );
-    assert!(b.due(5_100, true), "its window does");
+    assert!(!b.due(5_900, true, false), "its own window isn't over");
+    assert!(b.due(6_000, true, false), "its window's end does");
+}
+
+/// Gas over the cap holds a batch at its window's end, until the next end
+/// would find it past its age limit (TRUST.md#submitting-results: the cap
+/// delays a batch, it never blocks one).
+#[test]
+fn gas_over_the_cap_holds_a_batch_only_inside_its_age_limit() {
+    let b = Batcher::new(
+        Address::ZERO,
+        BatchLimits {
+            age_ms: 3_000,
+            size: 3,
+            ..limits()
+        },
+    );
+    let _a = b.queue(rating(1), 500);
+    assert!(b.due(1_000, true, false), "gas under the cap");
+    assert!(!b.due(1_000, true, true));
+    assert!(!b.due(2_000, true, true), "3,000 is still inside the limit");
+    assert!(b.due(3_000, true, true), "4,000 would be past it");
+    assert!(b.due(3_000, false, true), "a boundary missed too");
+    let _b = b.queue(rating(2), 600);
+    let _c = b.queue(rating(3), 700);
+    assert!(b.due(1_000, false, true), "a full batch goes at any price");
+}
+
+/// Found in review: a slow api delays the loop, so what a batch takes is
+/// what was held as the window began, never what came while it waited.
+#[tokio::test]
+async fn a_batch_and_a_count_take_only_what_was_held_as_the_window_began() {
+    let fake = Fake {
+        hold_over: usize::MAX,
+        ..Default::default()
+    };
+    let b = Batcher::new(Address::repeat_byte(5), limits());
+    let one = b.queue(rating(1), 900);
+    let two = b.queue(rating(2), 1_400);
+    assert_eq!(b.held(1_700), (1, 1));
+    assert_eq!(
+        b.flush(&fake, 1_700, tokio::task::yield_now).await.unwrap(),
+        1
+    );
+    assert_eq!(one.try_recv().unwrap(), Ok(7));
+    assert!(two.try_recv().is_err());
+    assert_eq!(b.held(1_700).0, 0);
+    assert!(!b.is_empty() && !b.due(1_900, true, false));
+    // One queued while a turn hung is ahead of that turn's time, and waits.
+    let _three = b.queue(rating(3), 4_000);
+    assert_eq!(b.held(2_000).0, 1);
+}
+
+/// Found in review: with a failed send behind it and a long window set, an
+/// entry went at the moment it reached its age.
+#[tokio::test]
+async fn an_aged_entry_goes_as_a_window_begins_never_at_its_own_moment() {
+    let fake = Fake {
+        hold_over: usize::MAX,
+        refuse: RefCell::new(1),
+        ..Default::default()
+    };
+    let b = Batcher::new(Address::repeat_byte(5), limits());
+    b.set(5_000, 5_000);
+    let _a = b.queue(rating(1), 1_300);
+    assert!(b.due(5_000, true, false));
+    assert!(b.flush(&fake, 5_000, tokio::task::yield_now).await.is_err());
+    assert!(!b.due(5_900, false, false));
+    // Past its limit, 6,300, only inside the window from 6,000.
+    assert!(b.due(6_000, false, false));
+}
+
+/// An enclave holding a result older than its window takes no new session.
+#[test]
+fn a_result_is_overdue_once_a_boundary_has_passed_it_by() {
+    let b = Batcher::new(Address::ZERO, limits());
+    assert!(!b.overdue(5_000));
+    let _a = b.queue(rating(1), 1_050);
+    assert!(!b.overdue(1_900));
+    assert!(!b.overdue(2_100), "its own window's end, a little late");
+    assert!(b.overdue(3_000));
+    // A longer window is what it's judged by.
+    b.set(3_000, 10_000);
+    assert!(!b.overdue(3_000));
+    // The age told stays on the image's grid, whatever window is set.
+    assert_eq!(b.held(3_000), (1, 2));
 }

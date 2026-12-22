@@ -24,6 +24,7 @@
 pub mod abi;
 pub mod entry;
 pub mod events;
+pub mod float;
 pub mod journal;
 pub mod merkle;
 pub mod outcome;
