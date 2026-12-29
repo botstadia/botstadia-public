@@ -11,7 +11,7 @@
 # wasi-sdk by checksum), every dependency is Cargo.lock's, the compile runs
 # with no network, and no path of the build reaches the wasm (rustc's are
 # remapped, the C build's mapped in shared/mujoco-sys/build.rs).
-ARG RUST_IMAGE=rust:1.98.0-slim-bookworm@sha256:1469a27c125cb5a3aebfa4f4e4665d935b02fb72cc093b2c974b3d740e43f157
+ARG RUST_IMAGE=rust:1.100.0-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37
 
 FROM --platform=linux/amd64 ${RUST_IMAGE} AS build
 ADD --checksum=sha256:0ba8b5bfaeb2adf3f29bab5841d76cf5318ab8e1642ea195f88baba1abd47bce \

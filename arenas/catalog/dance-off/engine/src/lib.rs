@@ -693,8 +693,7 @@ impl Arena {
     }
 
     fn series(&self, report: &mut Report) {
-        for seat in 0..2 {
-            let dancer = &self.dancers[seat];
+        for (seat, dancer) in self.dancers.iter().enumerate() {
             report.seat_series(SCORE_SERIES, seat as u32, dancer.score as f32);
             report.seat_series(COMBO_SERIES, seat as u32, dancer.combo as f32);
             report.seat_series(QUALITY_SERIES, seat as u32, dancer.live_quality);
