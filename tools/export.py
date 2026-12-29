@@ -49,6 +49,9 @@ FORBIDDEN = [
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"(?i)(api|secret|private)[_-]?key\s*[:=]\s*['\"]?[A-Za-z0-9_\-]{24,}",
 ]
+# More that mustn't be public, one expression a line, kept where this copy
+# isn't: in the source repository. An export without it fails.
+PRIVATE_WORDS = "export/private-words.txt"
 SECRET_NAMES = re.compile(r"(^|/)\.env(\..*)?$|(^|/)\.dev\.vars|\.key$|\.pem$")
 
 
@@ -184,6 +187,11 @@ def main():
     commit = git(args.source, "rev-parse", "--verify", f"{args.ref}^{{commit}}").strip()
     # The list, like everything else, as the commit has it.
     rules = parse_list(args.list, git(args.source, "show", f"{commit}:{args.list}"))
+    words = git(args.source, "show", f"{commit}:{PRIVATE_WORDS}").splitlines()
+    words = [f"(?i){w.strip()}" for w in words if w.strip() and not w.startswith("#")]
+    if not words:
+        sys.exit(f"{PRIVATE_WORDS} names nothing")
+    FORBIDDEN.extend(words)
     if os.path.realpath(args.dest) == os.path.realpath(args.source):
         sys.exit("--dest is the source repository")
     tracked = git(args.source, "ls-tree", "-r", "--full-tree", commit).splitlines()

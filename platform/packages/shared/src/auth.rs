@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::api::{Access, Empty, Endpoint, Method};
 
 /// The version of the terms of use and privacy policy. Raise it when they
-/// change, and everyone accepts the new text before they carry on.
-pub const TERMS_VERSION: u32 = 1;
+/// change, and everyone accepts the new text before they bet, add funds,
+/// upload or start earning again.
+pub const TERMS_VERSION: u32 = 2;
 
 pub const MIN_PASSWORD_LENGTH: usize = 8;
 pub const USERNAME_MIN_LENGTH: usize = 3;
@@ -57,9 +58,16 @@ pub struct Me {
 }
 
 impl Me {
-    /// Has a handle and has accepted the current terms.
+    /// Has a handle and has accepted the terms, whichever version was
+    /// current. Reading a wallet, claiming and withdrawing never need more.
     pub fn is_registered(&self) -> bool {
-        self.username.is_some() && self.terms_version.is_some_and(|v| v >= TERMS_VERSION)
+        self.username.is_some() && self.terms_version.is_some()
+    }
+
+    /// Has accepted the current terms: needed for anything new, such as a
+    /// bet, a deposit, an upload or starting to earn.
+    pub fn accepted_current_terms(&self) -> bool {
+        self.terms_version.is_some_and(|v| v >= TERMS_VERSION)
     }
 
     pub fn is_admin(&self) -> bool {
@@ -122,6 +130,13 @@ pub struct FinishRegistration {
     /// Must be [`TERMS_VERSION`]: the version the page showed.
     pub accept_terms_version: u32,
     pub opt_in_updates: bool,
+}
+
+/// An account with a handle, agreeing to terms that have changed since.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptTerms {
+    /// Must be [`TERMS_VERSION`]: the version the page showed.
+    pub version: u32,
 }
 
 /// Debug builds only: the last link the api would have emailed. Locally
@@ -267,6 +282,10 @@ endpoint!(
     AccountFinishRegistration, Post, "/account/finish-registration", Account, FinishRegistration => Me
 );
 endpoint!(
+    /// Agree to the current terms, for an account that agreed to older ones.
+    AccountAcceptTerms, Post, "/account/accept-terms", Account, AcceptTerms => Me
+);
+endpoint!(
     /// Debug builds only.
     DevLastAuthLink, Get, "/dev/last-auth-link", Public, Empty => DevAuthLink
 );
@@ -389,17 +408,18 @@ mod tests {
     }
 
     #[test]
-    fn registration_needs_a_handle_and_the_current_terms() {
-        assert!(me().is_registered());
+    fn registration_needs_a_handle_and_terms_and_anything_new_the_current_ones() {
+        assert!(me().is_registered() && me().accepted_current_terms());
         let mut partial = me();
         partial.username = None;
         assert!(!partial.is_registered());
         let mut old_terms = me();
         old_terms.terms_version = Some(TERMS_VERSION - 1);
-        assert!(!old_terms.is_registered());
+        assert!(old_terms.is_registered(), "their wallet stays open");
+        assert!(!old_terms.accepted_current_terms());
         let mut none = me();
         none.terms_version = None;
-        assert!(!none.is_registered());
+        assert!(!none.is_registered() && !none.accepted_current_terms());
     }
 
     #[test]

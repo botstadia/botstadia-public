@@ -1559,6 +1559,7 @@ mod tests {
             takes_key::<AuthConfirmReset>(),
             takes_key::<AuthSendVerification>(),
             takes_key::<AccountFinishRegistration>(),
+            takes_key::<AccountAcceptTerms>(),
             takes_key::<WalletSetupPost>(),
             takes_key::<WalletBindCancel>(),
             takes_key::<StatementsSubmit>(),
@@ -1779,8 +1780,7 @@ endpoint!(
 /// Whether betting is on, read from the settlement contract's own switch
 /// (`bettingOn`). The closed beta runs with it off: the site offers no bet,
 /// wallet or money flow, and switching it on brings them back with no new
-/// build (HIGH-LEVEL-BRIEF.md, "Are account wallets offered before betting
-/// is switched on?").
+/// build (OPERATIONS.md, "Prod and the closed beta").
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Betting {
     /// The settlement contract takes bets now.

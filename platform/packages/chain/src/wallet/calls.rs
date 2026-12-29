@@ -7,7 +7,8 @@ use alloy_primitives::{Address, B256, Bytes, U256};
 use alloy_sol_types::{SolCall, sol};
 
 use super::Contracts;
-use super::op::Call;
+use super::op::{Call, executeUserOpWithErrorStringCall};
+use super::safe::multiSendCall;
 use crate::abi::{Settlement, StandingOrders};
 
 sol! {
@@ -141,6 +142,9 @@ pub fn make_statement(c: &Contracts) -> Call {
     call(c.settlement, Settlement::makeStatementCall {}.abi_encode())
 }
 
+/// A list of bets: the contract skips one it refuses and the operation still
+/// succeeds, so a caller must look for each `Bet` event. The site sends one
+/// bet at a time by the call that reverts instead.
 pub fn bets(c: &Contracts, items: Vec<Settlement::BetItem>) -> Call {
     call(c.settlement, Settlement::betManyCall { items }.abi_encode())
 }
@@ -229,6 +233,68 @@ pub fn orders_stop(c: &Contracts, bots: Vec<B256>, balance: U256) -> anyhow::Res
     Ok(out)
 }
 
+/// `executeUserOp(address,uint256,bytes,uint8)` on the Safe's 4337 module.
+const EXECUTE_USER_OP: [u8; 4] = [0x7b, 0xb3, 0x74, 0x28];
+
+/// Whether an operation puts money into betting: a bet, a deposit for
+/// auto-back or an order that isn't being cleared. What the api refuses to
+/// relay from a place where betting is blocked (MONEY.md#eligibility).
+/// Claims, withdrawals and clearing an order never are. An operation in a
+/// shape we don't build isn't one of ours, and reads as `false`.
+pub fn puts_money_in(c: &Contracts, call_data: &[u8]) -> bool {
+    // The module's two entry points take the same arguments. We only build the
+    // first; a changed page could send the second.
+    let Some((selector, args)) = call_data.split_first_chunk::<4>() else {
+        return false;
+    };
+    if ![EXECUTE_USER_OP, executeUserOpWithErrorStringCall::SELECTOR].contains(selector) {
+        return false;
+    }
+    let Ok(op) = executeUserOpWithErrorStringCall::abi_decode_raw(args) else {
+        return false;
+    };
+    if op.operation == 0 {
+        return is_money_in(c, op.to, &op.data);
+    }
+    let Ok(batch) = multiSendCall::abi_decode(&op.data) else {
+        return false;
+    };
+    // `operation ‖ to ‖ value ‖ len ‖ data`, as `multi_send_tx` writes them.
+    let mut rest: &[u8] = &batch.transactions;
+    while rest.len() >= 85 {
+        let to = Address::from_slice(&rest[1..21]);
+        let len = usize::try_from(U256::from_be_slice(&rest[53..85])).unwrap_or(usize::MAX);
+        let Some(data) = rest[85..].get(..len) else {
+            return false;
+        };
+        if is_money_in(c, to, data) {
+            return true;
+        }
+        rest = &rest[85 + len..];
+    }
+    false
+}
+
+fn is_money_in(c: &Contracts, to: Address, data: &[u8]) -> bool {
+    let Some(selector) = data.first_chunk::<4>() else {
+        return false;
+    };
+    if to == c.settlement {
+        return [
+            Settlement::betForCall::SELECTOR,
+            Settlement::betForFromCall::SELECTOR,
+            Settlement::betManyCall::SELECTOR,
+            Settlement::betWeekForCall::SELECTOR,
+            Settlement::openAndBetForCall::SELECTOR,
+            Settlement::openAndBetWeekForCall::SELECTOR,
+        ]
+        .contains(selector);
+    }
+    Some(to) == c.standing_orders
+        && (*selector == StandingOrders::depositCall::SELECTOR
+            || StandingOrders::setOrderCall::abi_decode(data).is_ok_and(|o| !o.amount.is_zero()))
+}
+
 /// A first bet's whole batch: claim, approve exactly the stake, the
 /// statement if not yet made, the bets, then the paymaster's allowance
 /// renewed.
@@ -280,6 +346,71 @@ mod tests {
         assert_eq!(c.standing_orders, None, "an older setup still reads");
         c.standing_orders = orders;
         c
+    }
+
+    #[test]
+    fn money_into_betting_is_told_from_money_out() {
+        let orders = Address::repeat_byte(13);
+        let c = contracts(Some(orders));
+        let one = U256::from(1_000_000);
+        let bot = B256::repeat_byte(9);
+        let reads =
+            |calls: &[Call]| puts_money_in(&c, &super::super::op::call_data(&c, calls).unwrap());
+        let bet = |claims, statement| {
+            let item = Settlement::BetItem {
+                session: bot,
+                bot,
+                amount: one,
+                bettor: orders,
+                opening: Bytes::new(),
+            };
+            bet_batch(&c, claims, vec![item], statement, true)
+        };
+        // In: a bet behind any other calls, a deposit, an order.
+        assert!(reads(&bet(vec![], false)));
+        assert!(reads(&bet(vec![bot], true)));
+        assert!(reads(&order_set(&c, bot, one, 2, one, true).unwrap()));
+        assert!(reads(
+            &order_set(&c, bot, one, 2, U256::ZERO, false).unwrap()
+        ));
+        assert!(reads(&order_top_up(&c, one).unwrap()));
+        for selector in [
+            Settlement::betForCall::SELECTOR,
+            Settlement::betWeekForCall::SELECTOR,
+            Settlement::openAndBetForCall::SELECTOR,
+            Settlement::openAndBetWeekForCall::SELECTOR,
+        ] {
+            assert!(reads(&[call(c.settlement, selector.to_vec())]));
+        }
+        // The module's other entry point is the same operation.
+        let mut other = super::super::op::call_data(&c, &bet(vec![], false))
+            .unwrap()
+            .to_vec();
+        other[..4].copy_from_slice(&EXECUTE_USER_OP);
+        assert!(puts_money_in(&c, &other));
+        assert_eq!(
+            EXECUTE_USER_OP,
+            alloy_primitives::keccak256("executeUserOp(address,uint256,bytes,uint8)")[..4]
+        );
+        // Out: never refused.
+        assert!(!reads(&[claim(&c, vec![bot])]));
+        assert!(!reads(&[claim_builder_owed(&c)]));
+        assert!(!reads(&[transfer(&c, orders, one)]));
+        assert!(!reads(&[
+            claim(&c, vec![bot]),
+            transfer(&c, orders, one),
+            approve_paymaster(&c)
+        ]));
+        assert!(!reads(&orders_stop(&c, vec![bot, bot], one).unwrap()));
+        assert!(!reads(
+            &order_set(&c, bot, U256::ZERO, 0, U256::ZERO, false).unwrap()
+        ));
+        // Not ours, or cut short: nothing to refuse, and no panic.
+        assert!(!puts_money_in(&c, &[]));
+        let whole = super::super::op::call_data(&c, &bet(vec![bot], true)).unwrap();
+        for end in 0..whole.len() {
+            puts_money_in(&c, &whole[..end]);
+        }
     }
 
     #[test]
